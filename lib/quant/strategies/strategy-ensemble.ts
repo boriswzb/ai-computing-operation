@@ -20,7 +20,7 @@
  */
 
 import { KBar, Signal, Direction } from '../types';
-import { Strategy } from './strategy-engine';
+import { Strategy, MACDStrategy, KDJStrategy, RSIStrategy, MAStrategy, BollingerStrategy } from './strategy-engine';
 
 // ==================== 组合模式 ====================
 
@@ -378,7 +378,6 @@ export class StrategyEnsemble {
 
 /** 创建投票组合策略（MACD + KDJ + RSI 三投票） */
 export function createVotingEnsemble(): StrategyEnsemble {
-  const { MACDStrategy, KDJStrategy, RSIStrategy } = require('./strategy-engine');
   return new StrategyEnsemble('投票组合(MACD+KDJ+RSI)', {
     mode: 'voting',
     strategies: [new MACDStrategy(), new KDJStrategy(), new RSIStrategy()],
@@ -388,7 +387,6 @@ export function createVotingEnsemble(): StrategyEnsemble {
 
 /** 创建过滤组合策略（MACD主策略 + RSI过滤） */
 export function createFilterEnsemble(): StrategyEnsemble {
-  const { MACDStrategy, RSIStrategy } = require('./strategy-engine');
   return new StrategyEnsemble('过滤组合(MACD+RSI)', {
     mode: 'filter',
     strategies: [new MACDStrategy(), new RSIStrategy()],
@@ -399,7 +397,6 @@ export function createFilterEnsemble(): StrategyEnsemble {
 
 /** 创建加权组合策略（全5策略加权融合） */
 export function createWeightedEnsemble(): StrategyEnsemble {
-  const { MACDStrategy, KDJStrategy, MAStrategy, BollingerStrategy, RSIStrategy } = require('./strategy-engine');
   return new StrategyEnsemble('加权融合(5策略)', {
     mode: 'weighted',
     strategies: [
@@ -416,7 +413,6 @@ export function createWeightedEnsemble(): StrategyEnsemble {
 
 /** 创建动态切换组合策略（全5策略自适应） */
 export function createDynamicEnsemble(): StrategyEnsemble {
-  const { MACDStrategy, KDJStrategy, MAStrategy, BollingerStrategy, RSIStrategy } = require('./strategy-engine');
   return new StrategyEnsemble('动态切换(自适应)', {
     mode: 'dynamic',
     strategies: [

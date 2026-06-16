@@ -17,6 +17,7 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
+import QRCode from 'qrcode';
 import QuantNavbar from '@/components/quant/quant-navbar';
 
 interface ReportEntry {
@@ -48,7 +49,27 @@ interface DownloadMeta {
 }
 
 const DOWNLOADS: DownloadMeta[] = [
-  // 移动端 App 即将上线，敬请期待
+  {
+    id: 'android-quant-v1',
+    title: 'AI4U 量化交易系统',
+    version: 'v1.0.0',
+    filename: 'AI4UQuant-v1.0.0.apk',
+    size: 18432,
+    url: '/downloads/AI4UQuant-v1.0.0.apk',
+    platform: 'android',
+    releasedAt: '2026-06-16',
+    changelog: [
+      '🎉 首次发布 — 原生 WebView 容器',
+      '📊 加载速览模式 /quant（因子研究 / 盯盘 / 模拟交易）',
+      '🤖 支持自动驾驶日报 + 自动交易流水',
+      '📱 沉浸式全屏体验，隐藏浏览器工具栏',
+      '🔒 仅申请 INTERNET 权限，零隐私收集',
+      '📡 网络优先加载，离线回退缓存',
+      '⚡ 支持 JavaScript / DOM 存储 / 缩放',
+    ],
+    minOS: 'Android 7.0+ (API 26)',
+    sizeNote: '极简 WebView 容器 · 仅 17 KB — 数据实时从服务器加载',
+  },
 ];
 
 function formatSize(bytes: number): string {
@@ -129,7 +150,7 @@ export default function DownloadsPage() {
                   disabled={downloading}
                   className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg font-medium disabled:opacity-50"
                 >
-                  {downloading ? '下载中…' : '📥 立即下载 APK（5.6 MB）'}
+                  {downloading ? '下载中…' : '📥 立即下载 APK（17 KB）'}
                 </button>
               </div>
             </div>
@@ -144,11 +165,11 @@ export default function DownloadsPage() {
               <div className="flex-1">
                 <h3 className="text-base font-semibold text-blue-200 mb-1">iOS 用户请用 PWA 模式</h3>
                 <p className="text-sm text-slate-300 mb-2">
-                  打开 Safari 访问 <code className="bg-slate-800 px-1 rounded">ai4uclassroom.com/quant</code>，
+                  打开 Safari 访问 <code className="bg-slate-800 px-1 rounded">139.199.160.212:3000/quant</code>，
                   点击底部「分享」按钮 → 选择「添加到主屏幕」→ 像原生 App 一样用
                 </p>
                 <ol className="text-xs text-slate-400 space-y-1 ml-4 list-decimal">
-                  <li>Safari 打开 ai4uclassroom.com/quant</li>
+                  <li>Safari 打开 139.199.160.212:3000/quant</li>
                   <li>点底部 [⇧] 分享按钮</li>
                   <li>选「添加到主屏幕」</li>
                   <li>桌面上出现「AI4U Quant」图标 ✓</li>
@@ -168,15 +189,15 @@ export default function DownloadsPage() {
                   打开手机相机 → 扫描右侧二维码 → 用浏览器打开下载链接
                 </p>
                 <div className="text-xs text-slate-500 space-y-1">
-                  <div>📋 文件大小：5.6 MB</div>
+                  <div>📋 文件大小：17 KB</div>
                   <div>📦 包名：com.ai4u.quantapp</div>
                   <div>📱 系统要求：Android 7.0+</div>
-                  <div>🔗 加载地址：<code className="text-cyan-400">ai4uclassroom.com/quant</code></div>
+                  <div>🔗 加载地址：<code className="text-cyan-400">139.199.160.212:3000/quant</code></div>
                 </div>
               </div>
               <div className="flex justify-center">
                 <div className="bg-white p-4 rounded-lg shadow-xl">
-                  {DOWNLOADS[0] && <QRPlaceholder url={DOWNLOADS[0].url} />}
+                  {DOWNLOADS[0] && <QRCodeDisplay url={DOWNLOADS[0].url} />}
                 </div>
               </div>
             </div>
@@ -268,7 +289,7 @@ export default function DownloadsPage() {
               <span className="flex-shrink-0 w-7 h-7 rounded-full bg-cyan-900/50 text-cyan-300 flex items-center justify-center text-xs font-bold">1</span>
               <div>
                 <div className="font-medium text-slate-100">下载 APK</div>
-                <div className="text-xs text-slate-500">点击「下载 APK」或扫描二维码，文件 5.6 MB（很快）</div>
+                <div className="text-xs text-slate-500">点击「下载 APK」或扫描二维码，文件 17 KB（瞬间完成）</div>
               </div>
             </li>
             <li className="flex gap-3">
@@ -282,7 +303,7 @@ export default function DownloadsPage() {
               <span className="flex-shrink-0 w-7 h-7 rounded-full bg-cyan-900/50 text-cyan-300 flex items-center justify-center text-xs font-bold">3</span>
               <div>
                 <div className="font-medium text-slate-100">点击 APK 安装</div>
-                <div className="text-xs text-slate-500">移动端 App 即将上线，敬请期待</div>
+                <div className="text-xs text-slate-500">点击 APK 文件，根据系统提示完成安装</div>
               </div>
             </li>
             <li className="flex gap-3">
@@ -396,18 +417,34 @@ export default function DownloadsPage() {
   );
 }
 
-// -- 二维码占位（生产环境用 qrcode 库）--
-function QRPlaceholder({ url }: { url: string }) {
-  // 简化版：显示 21×21 格子占位（实际项目用 qrcode.react 生成 SVG）
-  const grid = Array.from({ length: 21 * 21 }, (_, i) => {
-    // 伪随机：基于 URL hash
-    return ((url.charCodeAt(i % url.length) + i) % 3) === 0;
-  });
+// -- 二维码（使用 qrcode 库生成真实 SVG 二维码）--
+function QRCodeDisplay({ url }: { url: string }) {
+  const [dataUrl, setDataUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    QRCode.toDataURL(url, {
+      width: 192,
+      margin: 1,
+      color: {
+        dark: '#0F172A',
+        light: '#FFFFFF',
+      },
+    }).then(setDataUrl).catch(() => setDataUrl(null));
+  }, [url]);
+
+  if (!dataUrl) {
+    return (
+      <div className="w-48 h-48 bg-slate-800 rounded flex items-center justify-center text-xs text-slate-500">
+        二维码生成中…
+      </div>
+    );
+  }
+
   return (
-    <div className="grid grid-cols-21 gap-0 w-48 h-48" style={{ gridTemplateColumns: 'repeat(21, minmax(0, 1fr))' }}>
-      {grid.map((on, i) => (
-        <div key={i} className={on ? 'bg-slate-900' : 'bg-white'} style={{ aspectRatio: '1' }} />
-      ))}
-    </div>
+    <img
+      src={dataUrl}
+      alt="下载二维码"
+      className="w-48 h-48 rounded shadow-lg"
+    />
   );
 }

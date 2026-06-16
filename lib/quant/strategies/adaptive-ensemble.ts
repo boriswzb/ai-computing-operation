@@ -9,7 +9,7 @@
  */
 
 import { KBar, Signal, Direction } from '../types';
-import { Strategy, StrategyFactory, StrategyType } from '../strategies/strategy-engine';
+import { Strategy, MACDStrategy, KDJStrategy, MAStrategy, BollingerStrategy, RSIStrategy, StrategyFactory, StrategyType } from '../strategies/strategy-engine';
 import { StrategyEnsemble, EnsembleSignal, EnsembleConfig } from '../strategies/strategy-ensemble';
 import { MarketRegimeClassifier, MarketRegime } from '../market/market-regime';
 
@@ -222,8 +222,6 @@ export class AdaptiveEnsembleEngine {
  * 创建自适应组合策略（5个基础策略 + 市场状态感知）
  */
 export function createAdaptiveEnsemble(marketClassifier: MarketRegimeClassifier): AdaptiveEnsembleEngine {
-  const { MACDStrategy, KDJStrategy, MAStrategy, BollingerStrategy, RSIStrategy } = require('../strategies/strategy-engine');
-
   const strategies = [
     new MACDStrategy(),
     new KDJStrategy(),

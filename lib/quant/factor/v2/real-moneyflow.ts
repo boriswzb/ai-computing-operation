@@ -49,55 +49,71 @@ export async function fetchMainNetInflow(code: string, days = 60): Promise<RealM
   const secid = codeToSecid(code);
   const url = `https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get?lmt=${days}&klt=1&fields1=f1,f2,f3,f4&fields2=f51,f52,f53,f54,f55,f56,f57,f58&secid=${secid}`;
 
-  try {
-    const res = await fetch(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        'Referer': 'https://quote.eastmoney.com/',
-        'Accept': '*/*',
-      },
-      // 5s 超时
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!res.ok) return [];
-    const json = await res.json();
-    if (json.rc !== 0 || !json.data) return [];
-    const data = json.data as EastMoneyFlowKline;
-    return (data.klines || []).map(line => {
-      const parts = line.split(',');
-      // 顺序：日期,主力净流入,小单,中单,大单,超大单,主力净流入占比,成交额
-      // 但 fields 顺序可能不同，根据实际 fields2 解析
-      // 实际接口返回 fields2=f51=日期,f52=主力净流入,f53=小单,f54=中单,f55=大单,f56=超大单,f57=主力净流入占比,f58=成交额
-      const date = parts[0];
-      const main = parseFloat(parts[1]) || 0;
-      const small = parseFloat(parts[2]) || 0;
-      const medium = parseFloat(parts[3]) || 0;
-      const large = parseFloat(parts[4]) || 0;
-      const superLarge = parseFloat(parts[5]) || 0;
-      const ratio = parseFloat(parts[6]) || 0;
-      return {
-        date,
-        mainNetInflow: main,
-        smallNet: small,
-        mediumNet: medium,
-        largeNet: large,
-        superLargeNet: superLarge,
-        mainNetInflowRatio: ratio,
-      };
-    });
-  } catch (e) {
-    console.warn(`[RealMoneyFlow] ${code} fetch failed:`, e instanceof Error ? e.message : e);
-    return [];
+  // 重试 2 次 + 指数退避
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await fetch(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          'Referer': 'https://quote.eastmoney.com/',
+          'Accept': '*/*',
+        },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) {
+        if (attempt < 2) {
+          await new Promise(r => setTimeout(r, (attempt + 1) * 1000));
+          continue;
+        }
+        return [];
+      }
+      const json = await res.json();
+      if (json.rc !== 0 || !json.data) {
+        if (attempt < 2) {
+          await new Promise(r => setTimeout(r, (attempt + 1) * 1000));
+          continue;
+        }
+        return [];
+      }
+      const data = json.data as EastMoneyFlowKline;
+      return (data.klines || []).map(line => {
+        const parts = line.split(',');
+        const date = parts[0];
+        const main = parseFloat(parts[1]) || 0;
+        const small = parseFloat(parts[2]) || 0;
+        const medium = parseFloat(parts[3]) || 0;
+        const large = parseFloat(parts[4]) || 0;
+        const superLarge = parseFloat(parts[5]) || 0;
+        const ratio = parseFloat(parts[6]) || 0;
+        return {
+          date,
+          mainNetInflow: main,
+          smallNet: small,
+          mediumNet: medium,
+          largeNet: large,
+          superLargeNet: superLarge,
+          mainNetInflowRatio: ratio,
+        };
+      });
+    } catch (e) {
+      if (attempt < 2) {
+        await new Promise(r => setTimeout(r, (attempt + 1) * 1000));
+        continue;
+      }
+      console.warn(`[RealMoneyFlow] ${code} 重试3次仍失败:`, e instanceof Error ? e.message : e);
+      return [];
+    }
   }
+  return [];
 }
 
-// -- 批量拉（并发 5）----------------------------------
+// -- 批量拉（并发 3 + 批间延迟）-------------------------------
 export async function fetchMainNetInflowBatch(
   codes: string[],
   days = 60
 ): Promise<Map<string, RealMoneyFlow[]>> {
   const result = new Map<string, RealMoneyFlow[]>();
-  const CONCURRENCY = 5;
+  const CONCURRENCY = 3;
   for (let i = 0; i < codes.length; i += CONCURRENCY) {
     const batch = codes.slice(i, i + CONCURRENCY);
     const results = await Promise.all(
@@ -105,6 +121,10 @@ export async function fetchMainNetInflowBatch(
     );
     for (const { code, flows } of results) {
       result.set(code, flows);
+    }
+    // 每批间隔 500ms，避免触发 API 限流
+    if (i + CONCURRENCY < codes.length) {
+      await new Promise(r => setTimeout(r, 500));
     }
   }
   return result;

@@ -24,6 +24,7 @@ import { QuantCacheProvider } from '@/lib/quant/data/quant-cache-context';
 import { QuantDataProvider } from '@/lib/quant/data/quant-data-provider';
 import { useMarketStatus } from '@/lib/quant/hooks/use-market-status';
 import { UserIdentityBadge } from '@/components/quant/user-identity-badge';
+import { ErrorBoundary } from '@/components/error-boundary';
 import { StockTable, toStockRow } from '@/components/quant/stock-table';
 import StockChart from '@/components/quant/stock-chart';
 import { OnboardingWizard } from './components/OnboardingWizard';
@@ -8240,30 +8241,32 @@ export default function QuantLitePage() {
             <TopBar />
             <PriceAnomalyDetector />
             <main className="max-w-7xl mx-auto px-4 py-6">
-              <MarketOverview />
-              <RiskEventStream />
-              <TodayRecommendations
+              <ErrorBoundary><MarketOverview /></ErrorBoundary>
+              <ErrorBoundary><RiskEventStream /></ErrorBoundary>
+              <ErrorBoundary><TodayRecommendations
                 onAddToSimulator={() => {}}
                 onShowDetail={(s) => setSelectedDetail(s)}
                 onShowScoreDetail={(s) => setSelectedScoreDetail(s)}
-              />
-              <WatchlistMonitor
+              /></ErrorBoundary>
+              <ErrorBoundary><WatchlistMonitor
                 onGoPro={() => {}}
                 onShowDetail={(s) => setSelectedDetail(s)}
-              />
-              <V1VsV2BacktestPanel />
-              <SimulatorSnapshot />
-              <EquityCurveChart />
-              <RiskSettingsPanel />
-              <PortfolioOverlapAnalysis />
-              <AIDiagnosisPanel />
-              <StrategyEffectiveness />
+              /></ErrorBoundary>
+              <ErrorBoundary><V1VsV2BacktestPanel /></ErrorBoundary>
+              <ErrorBoundary><SimulatorSnapshot /></ErrorBoundary>
+              <ErrorBoundary><EquityCurveChart /></ErrorBoundary>
+              <ErrorBoundary><RiskSettingsPanel /></ErrorBoundary>
+              <ErrorBoundary><PortfolioOverlapAnalysis /></ErrorBoundary>
+              <ErrorBoundary><AIDiagnosisPanel /></ErrorBoundary>
+              <ErrorBoundary><StrategyEffectiveness /></ErrorBoundary>
+              <ErrorBoundary>
               <div data-section-target="autopilot">
                 <AutoPilotDailyReport />
                 <AutoTradeJournal />
                 <WeeklyReview />
               </div>
-              <AdvancedFeatures />
+              </ErrorBoundary>
+              <ErrorBoundary><AdvancedFeatures /></ErrorBoundary>
               <footer className="text-center text-xs text-slate-600 py-4">
                 AI4U 量化交易学习系统 · 速览模式 · 模拟盘仅供学习研究，不构成投资建议
               </footer>

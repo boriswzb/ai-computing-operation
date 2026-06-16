@@ -15,35 +15,18 @@ import { AdvancedPositionManager, StopConfig } from '../risk/position-manager';
 import { PositionSizer, PositionSizingConfig } from '../risk/position-sizer';
 import { MarketRegimeClassifier, MarketBreadthData } from '../market/market-regime';
 import { dataSourceManager } from '../data/data-source';
+import { WilliamsRStrategy, BiasStrategy, MFIStrategy, StochasticStrategy, VolumeBreakoutStrategy, CompositeStrategy } from '../strategies/new-strategies';
 
 // ==================== 策略工厂 ====================
 
 function makeSingleStrategy(type: string): Strategy {
   // Phase 2 新策略
-  if (type === 'williams') {
-    const { WilliamsRStrategy } = require('../strategies/new-strategies');
-    return new WilliamsRStrategy();
-  }
-  if (type === 'bias') {
-    const { BiasStrategy } = require('../strategies/new-strategies');
-    return new BiasStrategy();
-  }
-  if (type === 'mfi') {
-    const { MFIStrategy } = require('../strategies/new-strategies');
-    return new MFIStrategy();
-  }
-  if (type === 'stochastic') {
-    const { StochasticStrategy } = require('../strategies/new-strategies');
-    return new StochasticStrategy();
-  }
-  if (type === 'volume') {
-    const { VolumeBreakoutStrategy } = require('../strategies/new-strategies');
-    return new VolumeBreakoutStrategy();
-  }
-  if (type === 'composite') {
-    const { CompositeStrategy } = require('../strategies/new-strategies');
-    return new CompositeStrategy();
-  }
+  if (type === 'williams')    return new WilliamsRStrategy();
+  if (type === 'bias')        return new BiasStrategy();
+  if (type === 'mfi')         return new MFIStrategy();
+  if (type === 'stochastic')  return new StochasticStrategy();
+  if (type === 'volume')      return new VolumeBreakoutStrategy();
+  if (type === 'composite')   return new CompositeStrategy();
   // 基础策略
   switch (type) {
     case 'kdj':       return new KDJStrategy();

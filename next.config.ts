@@ -1,7 +1,7 @@
 import type { NextConfig } from 'next';
 
 const nextConfig: NextConfig = {
-  output: process.env.VERCEL ? undefined : 'standalone',
+  output: undefined,
   serverExternalPackages: [],
   typescript: {
     // 跳过 node_modules 类型检查，避免 Next.js 内部类型与当前 TS 版本冲突
