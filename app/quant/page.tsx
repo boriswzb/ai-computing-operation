@@ -30,6 +30,7 @@ import StockChart from '@/components/quant/stock-chart';
 import { OnboardingWizard } from './components/OnboardingWizard';
 import { MobileBottomTabBar } from './components/MobileBottomTabBar';
 import { ScoreDetailModal } from '@/components/quant/score-detail-modal';
+import type { ScoreDetailStock } from '@/components/quant/score-detail-modal';
 import { TodayRecommendations } from '@/components/quant/today-recommendations';
 import { SimulatorSnapshot } from '@/components/quant/simulator-snapshot';
 import { AutoPilotProvider, useAutoPilot, SimOrder } from '@/components/quant/auto-pilot-provider';
@@ -3351,16 +3352,15 @@ export default function QuantLitePage() {
     return () => clearInterval(id);
   }, []);
 
-  // 📊 股票详情弹窗（点击股票名 → 弹出 K 线 / 分时 / 财务概览）
-  const [selectedDetail, setSelectedDetail] = useState<{ code: string; name: string } | null>(null);
 
   // 📐 综合分详情弹窗（点击综合分 → 弹出 8 大类 / 3 大支柱构成 + 计算公式）
+  const [selectedDetail, setSelectedDetail] = useState<{ code: string; name?: string } | null>(null);
   const [selectedScoreDetail, setSelectedScoreDetail] = useState<ScoreDetailStock | null>(null);
-  // 当前选用的评分版本（v1 3-pillar / v2 8 大类）— 弹窗用它决定展示哪套公式
   const [scoreVersion] = useState<'v1' | 'v2'>(() => {
     if (typeof localStorage === 'undefined') return 'v2';
     return (localStorage.getItem('quant_score_version') as 'v1' | 'v2') || 'v2';
   });
+  const [snapshotStats, setSnapshotStats] = useState<any>(null);
 
   return (
     <QuantCacheProvider>

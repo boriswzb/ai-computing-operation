@@ -65,7 +65,7 @@ const formatAnalysisDate = (d: string) => {
 
 // ==================== ②+ 综合分详情弹窗（v1 3-pillar / v2 8 大类） ====================
 
-interface ScoreDetailStock {
+export interface ScoreDetailStock {
   code: string;
   name: string;
   compositeScore: number;

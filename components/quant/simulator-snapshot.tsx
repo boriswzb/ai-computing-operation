@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { toast } from 'sonner';
 import { Download, Upload, AlertTriangle } from 'lucide-react';
 import { ErrorBoundary } from '@/components/error-boundary';
