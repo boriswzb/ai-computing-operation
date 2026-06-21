@@ -500,6 +500,13 @@ function WatchlistMonitor({ onGoPro, onShowDetail }: { onGoPro: (tab: string) =>
   const [adding, setAdding] = useState('');
   // 每只股票独立记住上次输入的股数（A 股必须 100 的整数倍 = 1 手）
   const [volumes, setVolumes] = useState<Record<string, number>>({});
+  // v3.0.3：手动添加股票 — 搜索输入框
+  const [searchQ, setSearchQ] = useState('');
+  const [searchResults, setSearchResults] = useState<{ code: string; name: string; exchange: string; pinyin?: string }[]>([]);
+  const [showSearch, setShowSearch] = useState(false);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const searchRef = useRef<HTMLDivElement>(null);
+  const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const setVolumeFor = (code: string, v: number) => {
     // 自动向下取整到 100 的倍数（至少 100）
     const rounded = Math.max(100, Math.floor(v / 100) * 100);
@@ -582,6 +589,69 @@ function WatchlistMonitor({ onGoPro, onShowDetail }: { onGoPro: (tab: string) =>
     }
   };
 
+  // v3.0.3：搜索股票并加入自选
+  const searchStock = (keyword: string) => {
+    if (searchTimer.current) clearTimeout(searchTimer.current);
+    if (!keyword.trim()) {
+      setSearchResults([]);
+      setShowSearch(false);
+      setSearchLoading(false);
+      return;
+    }
+    setSearchLoading(true);
+    searchTimer.current = setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/stock/search?q=${encodeURIComponent(keyword.trim())}&limit=8`);
+        const json = await res.json();
+        setSearchResults(json.data || []);
+        setShowSearch(true);
+      } catch {
+        setSearchResults([]);
+      } finally {
+        setSearchLoading(false);
+      }
+    }, 200);
+  };
+
+  // 点击外部关闭搜索下拉
+  useEffect(() => {
+    const handler = (e: MouseEvent) => {
+      if (searchRef.current && !searchRef.current.contains(e.target as Node)) {
+        setShowSearch(false);
+      }
+    };
+    document.addEventListener('mousedown', handler);
+    return () => document.removeEventListener('mousedown', handler);
+  }, []);
+
+  // 将搜索到的股票加入自选
+  const handleAddStock = (s: { code: string; name: string }) => {
+    if (adding) return;
+    try {
+      const raw = localStorage.getItem('quant_watchlist');
+      const existing: { code: string; name: string; addedAt?: number }[] = raw ? JSON.parse(raw) : [];
+      if (existing.some(c => c.code === s.code)) {
+        toast.info(`${s.name} 已在自选股中`);
+        setSearchQ('');
+        setSearchResults([]);
+        setShowSearch(false);
+        return;
+      }
+      existing.push({ code: s.code, name: s.name, addedAt: Date.now() });
+      localStorage.setItem('quant_watchlist', JSON.stringify(existing));
+      // 广播事件让其他组件刷新 inWatchlist 标记
+      window.dispatchEvent(new CustomEvent('quant:watchlist-changed', { detail: { codes: [s.code], action: 'add' } }));
+      // 刷新当前列表
+      setSearchQ('');
+      setSearchResults([]);
+      setShowSearch(false);
+      refresh();
+      toast.success(`已加入 ${s.name}`);
+    } catch (e) {
+      toast.error('添加失败: ' + (e as any)?.message);
+    }
+  };
+
   // 快速买入/卖出（手动模式）— volume 由 UI 输入框传入，不再硬编码 100
   const handleQuickOrder = async (code: string, direction: 'long' | 'short', volume: number) => {
     if (adding) return;
@@ -618,7 +688,46 @@ function WatchlistMonitor({ onGoPro, onShowDetail }: { onGoPro: (tab: string) =>
         <div className="bg-slate-900 border border-slate-800 border-dashed rounded-xl p-8 text-center">
           <div className="text-3xl mb-2">📡</div>
           <p className="text-slate-400 text-sm">还没有自选股</p>
-          <p className="text-slate-500 text-xs mt-1">在"今日推荐"或因子研究页面加入自选股</p>
+          <p className="text-slate-500 text-xs mt-1 mb-4">在"今日推荐"或因子研究页面加入，也可直接搜索</p>
+          {/* v3.0.3：手动搜索添加 */}
+          <div ref={searchRef} className="relative max-w-xs mx-auto">
+            <div className="relative">
+              <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none text-sm">
+                {searchLoading ? <span className="animate-spin inline-block">⟳</span> : '🔍'}
+              </span>
+              <input
+                type="text"
+                value={searchQ}
+                onChange={e => { setSearchQ(e.target.value); searchStock(e.target.value); }}
+                onFocus={() => searchResults.length > 0 && setShowSearch(true)}
+                placeholder="输入股票代码或名称..."
+                className="w-full pl-9 pr-3 py-2 bg-slate-800 border border-slate-600 text-white rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                autoComplete="off"
+              />
+            </div>
+            {showSearch && searchResults.length > 0 && (
+              <div className="absolute top-full left-0 right-0 mt-1 bg-slate-800 border border-slate-600 rounded-lg shadow-xl z-50 overflow-hidden">
+                {searchResults.map(s => (
+                  <button
+                    key={s.code}
+                    onClick={() => handleAddStock(s)}
+                    className="w-full flex items-center justify-between px-4 py-2.5 text-left hover:bg-slate-700 transition-colors"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span className={`text-sm font-bold shrink-0 ${
+                        s.exchange === 'SH' ? 'text-blue-400' :
+                        s.exchange === 'BJ' ? 'text-orange-400' :
+                        'text-green-400'
+                      }`}>{s.name}</span>
+                      <span className="text-xs text-slate-500 shrink-0">{s.code.split('.')[0]}</span>
+                      {s.pinyin && <span className="text-xs text-slate-600 shrink-0">{s.pinyin.toUpperCase()}</span>}
+                    </div>
+                    <span className="text-xs text-cyan-400 shrink-0 whitespace-nowrap">+ 加入</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       </section>
     );
@@ -632,6 +741,9 @@ function WatchlistMonitor({ onGoPro, onShowDetail }: { onGoPro: (tab: string) =>
           <p className="text-xs text-slate-500 mt-0.5">{items.length} 只自选股 · 每 10s 自动刷新</p>
         </div>
         <div className="flex items-center gap-2 w-fit">
+          <button onClick={() => setShowSearch(s => !s)} className="text-xs px-3 py-1 rounded border border-slate-700 hover:border-blue-500 hover:text-blue-400 text-slate-300 whitespace-nowrap transition-colors" title="搜索并添加自选股">
+            {showSearch ? '✕ 收起' : '+ 搜索添加'}
+          </button>
           <button onClick={handleClearAll} disabled={items.length === 0} className="text-xs px-3 py-1 rounded border border-slate-700 hover:border-rose-500 hover:text-rose-400 text-slate-400 disabled:opacity-40 disabled:hover:border-slate-700 disabled:hover:text-slate-400 transition-colors whitespace-nowrap" title="清空全部自选股">
             🗑️ 清空
           </button>
@@ -640,6 +752,47 @@ function WatchlistMonitor({ onGoPro, onShowDetail }: { onGoPro: (tab: string) =>
           </button>
         </div>
       </div>
+      {/* v3.0.3：搜索添加 — 点击 '+ 搜索添加' 展开 */}
+      {showSearch && (
+        <div ref={searchRef} className="relative mb-3">
+          <div className="relative">
+            <span className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none text-sm">
+              {searchLoading ? <span className="animate-spin inline-block">⟳</span> : '🔍'}
+            </span>
+            <input
+              type="text"
+              value={searchQ}
+              onChange={e => { setSearchQ(e.target.value); searchStock(e.target.value); }}
+              onFocus={() => searchResults.length > 0 && setShowSearch(true)}
+              placeholder="输入股票代码或名称..."
+              className="w-full pl-9 pr-3 py-2 bg-slate-800 border border-slate-600 text-white rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+              autoComplete="off"
+            />
+          </div>
+          {searchResults.length > 0 && (
+            <div className="absolute top-full left-0 right-0 mt-1 bg-slate-800 border border-slate-600 rounded-lg shadow-xl z-50 overflow-hidden">
+              {searchResults.map(s => (
+                <button
+                  key={s.code}
+                  onClick={() => handleAddStock(s)}
+                  className="w-full flex items-center justify-between px-4 py-2.5 text-left hover:bg-slate-700 transition-colors"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className={`text-sm font-bold shrink-0 ${
+                      s.exchange === 'SH' ? 'text-blue-400' :
+                      s.exchange === 'BJ' ? 'text-orange-400' :
+                      'text-green-400'
+                    }`}>{s.name}</span>
+                    <span className="text-xs text-slate-500 shrink-0">{s.code.split('.')[0]}</span>
+                    {s.pinyin && <span className="text-xs text-slate-600 shrink-0">{s.pinyin.toUpperCase()}</span>}
+                  </div>
+                  <span className="text-xs text-cyan-400 shrink-0 whitespace-nowrap">+ 加入</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
       {loading ? (
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-8 text-center text-slate-500 text-sm">加载中…</div>
       ) : (
