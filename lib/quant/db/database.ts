@@ -122,13 +122,21 @@ class QuantDatabase extends Dexie {
 
   this.version(9).stores({
     // v3.0（2026-06-15）：每日 raw 因子快照表
-    //   用途：WF 真实收益回测 + 历史 IC 统计
-    //   id 格式：`${date}_${code}`（每天每票一条）
-    //   复合索引：[date+code] 用于查某天的所有股票
-    //   复合索引：[code+date] 用于查某只股票的历史因子时序
     factorICRecords: 'id, date, code, [date+code], nextReturn5, nextReturn20',
     factorAnalysisSummary: 'id, factorName, period, date, [factorName+period]',
     stockScores: 'id, date, code, period, scoreVersion, [date+period+scoreVersion], [date+period+scoreVersion+code], compositeScore',
+    stockCache: 'id, type, code, [type+code], fetchedAt',
+    walkforwardReports: 'id, date, period, weightMode, [date+period+weightMode], timestamp',
+    factorSnapshots: 'id, date, code, industry, [date+code], [code+date], [date+industry]',
+  });
+
+  this.version(10).stores({
+    // v3.1（2026-06-21）：stockScores 加 userId 实现多用户隔离
+    //   id 格式改为 `${userId}_${code}_${period}_${scoreVersion}`
+    //   userId 直接索引，复合索引 [userId+date+period+scoreVersion] 精确查询
+    factorICRecords: 'id, date, code, [date+code], nextReturn5, nextReturn20',
+    factorAnalysisSummary: 'id, factorName, period, date, [factorName+period]',
+    stockScores: 'id, userId, date, code, period, scoreVersion, [userId+date+period+scoreVersion], [userId+date+period+scoreVersion+code], compositeScore',
     stockCache: 'id, type, code, [type+code], fetchedAt',
     walkforwardReports: 'id, date, period, weightMode, [date+period+weightMode], timestamp',
     factorSnapshots: 'id, date, code, industry, [date+code], [code+date], [date+industry]',

@@ -63,6 +63,227 @@ const formatAnalysisDate = (d: string) => {
   return `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}`;
 };
 
+// ==================== 持仓行（含迷你 sparkline + 加仓/减仓/清仓） ====================
+
+interface PositionRowPos {
+  code: string;
+  name?: string;
+  volume: number;
+  avgCost: number;
+  currentPrice: number;
+  unrealizedPnL: number;
+  unrealizedPnLPct: number;
+}
+
+function PositionRow({
+  pos,
+  acting,
+  onOrder,
+}: {
+  pos: PositionRowPos;
+  acting: boolean;
+  onOrder: (code: string, direction: 'long' | 'short', volume: number) => Promise<void>;
+}) {
+  // 单行持仓的可调股数（A 股 100 整数倍，默认 100）
+  const [vol, setVol] = useState<number>(100);
+  // 当前实时价（用于估算金额）
+  const price = pos.currentPrice;
+
+  const incVol = () => setVol(v => Math.min(99_900, v + 100));   // 上限 999 手
+  const decVol = () => setVol(v => Math.max(100, v - 100));
+
+  const handleBuy = () => onOrder(pos.code, 'long', vol);
+  const handleSell = () => onOrder(pos.code, 'short', vol);
+
+  // 清仓：弹 confirm（沿用项目"具体数字"确认模式，避免误操作）
+  const handleClear = () => {
+    const ok = window.confirm(
+      `🧹 确认清仓 ${pos.name || pos.code}？\n\n` +
+      `当前持仓：${pos.volume} 股\n` +
+      `最新价：¥${fmtPrice(price)}\n` +
+      `持仓市值：¥${fmtMoney(price * pos.volume)}\n` +
+      `浮盈/亏：${pos.unrealizedPnL >= 0 ? '+' : ''}¥${fmtMoney(Math.abs(pos.unrealizedPnL))}（${pos.unrealizedPnLPct >= 0 ? '+' : ''}${pos.unrealizedPnLPct.toFixed(2)}%）\n\n` +
+      `将按市价卖出全部 ${pos.volume} 股，确认执行？`
+    );
+    if (!ok) return;
+    onOrder(pos.code, 'short', pos.volume);
+  };
+
+  const sellExceedsHolding = vol > pos.volume;
+
+  return (
+    <div className={`bg-slate-950/40 border rounded-lg p-2.5 transition-all ${
+      acting ? 'border-cyan-700/60 bg-cyan-950/20' : 'border-slate-800/60'
+    }`}>
+      {/* 上排：股票信息 + sparkline + 实时价/盈亏 */}
+      <div className="flex items-center justify-between text-sm">
+        <div className="flex-1 min-w-0">
+          <div className="text-white font-medium truncate">{pos.name || pos.code}</div>
+          <div className="text-xs text-slate-500">{pos.code} · {pos.volume} 股 · 成本 {fmtPrice(pos.avgCost)}</div>
+        </div>
+        <div className="w-20 mx-2 shrink-0">
+          <MiniSparkline code={pos.code} />
+        </div>
+        <div className="text-right shrink-0">
+          <div className="text-white font-semibold">{fmtPrice(pos.currentPrice)}</div>
+          <div className={`text-xs font-bold flex items-center gap-1 justify-end ${pos.unrealizedPnL >= 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+            <span>{pos.unrealizedPnL >= 0 ? '↑' : '↓'}</span>
+            <span>{fmtMoney(Math.abs(pos.unrealizedPnL))}</span>
+            <span className="text-[10px] opacity-80">({pos.unrealizedPnLPct >= 0 ? '+' : ''}{pos.unrealizedPnLPct.toFixed(2)}%)</span>
+          </div>
+        </div>
+      </div>
+
+      {/* 下排：股数步进器 + 买入/卖出/清仓 */}
+      <div className="flex items-center gap-2 mt-2 pt-2 border-t border-slate-800/40">
+        {/* 步进器 */}
+        <div className="flex items-center bg-slate-900 border border-slate-700/60 rounded overflow-hidden h-6">
+          <button
+            onClick={decVol}
+            disabled={acting || vol <= 100}
+            className="w-7 h-6 text-slate-300 hover:bg-slate-700 disabled:opacity-30 disabled:cursor-not-allowed text-sm leading-none"
+            title="减少 100 股"
+            type="button"
+          >
+            −
+          </button>
+          <input
+            type="number"
+            value={vol}
+            onChange={e => {
+              const n = parseInt(e.target.value || '0', 10);
+              if (isNaN(n)) { setVol(100); return; }
+              // 强制 100 整数倍（向上取整）
+              setVol(Math.max(100, Math.min(99_900, Math.ceil(n / 100) * 100)));
+            }}
+            disabled={acting}
+            className="w-14 h-6 text-center text-xs bg-transparent text-slate-200 border-x border-slate-700/60 focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none"
+            step={100}
+            min={100}
+            max={99900}
+            title="调整股数（100 整数倍）"
+          />
+          <button
+            onClick={incVol}
+            disabled={acting || vol >= 99_900}
+            className="w-7 h-6 text-slate-300 hover:bg-slate-700 disabled:opacity-30 disabled:cursor-not-allowed text-sm leading-none"
+            title="增加 100 股"
+            type="button"
+          >
+            +
+          </button>
+        </div>
+        <span className="text-[10px] text-slate-500 mr-0.5" title={`估算金额 ¥${(price * vol).toFixed(0)}`}>
+          ¥{(price * vol / 1000).toFixed(1)}k
+        </span>
+
+        {/* 买入 */}
+        <button
+          onClick={handleBuy}
+          disabled={acting}
+          className="flex-1 h-6 text-[11px] font-medium rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-40 disabled:cursor-not-allowed text-white flex items-center justify-center gap-1"
+          title={`按市价买入 ${vol} 股 ${pos.name || pos.code}（估算 ¥${(price * vol).toFixed(0)}）`}
+          type="button"
+        >
+          {acting ? <span className="animate-pulse">⏳</span> : <>🟢 买入</>}
+        </button>
+
+        {/* 卖出 */}
+        <button
+          onClick={handleSell}
+          disabled={acting || sellExceedsHolding}
+          className={`flex-1 h-6 text-[11px] font-medium rounded text-white flex items-center justify-center gap-1 disabled:cursor-not-allowed ${
+            sellExceedsHolding
+              ? 'bg-slate-700 opacity-40'
+              : 'bg-emerald-600 hover:bg-emerald-500'
+          } ${acting ? 'opacity-40' : ''}`}
+          title={sellExceedsHolding
+            ? `持仓仅 ${pos.volume} 股，无法卖出 ${vol} 股`
+            : `按市价卖出 ${vol} 股 ${pos.name || pos.code}`}
+          type="button"
+        >
+          {acting ? <span className="animate-pulse">⏳</span> : <>🔴 卖出</>}
+        </button>
+
+        {/* 清仓 */}
+        <button
+          onClick={handleClear}
+          disabled={acting}
+          className="h-6 w-7 text-[11px] font-medium rounded bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-slate-200 border border-slate-600 flex items-center justify-center"
+          title={`清仓全部 ${pos.volume} 股`}
+          type="button"
+        >
+          🧹
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 5日价格走势迷你 SVG 折线（80x24）
+ * - 调用 /api/stock/kline?code=xxx&period=day&limit=5
+ * - 缓存 5min（避免每 10s 重复请求）
+ * - 涨=rose 红，跌=emerald 绿
+ */
+const _sparklineCache = new Map<string, { data: number[]; ts: number }>();
+const SPARKLINE_TTL = 5 * 60 * 1000;
+
+function MiniSparkline({ code }: { code: string }) {
+  const [points, setPoints] = useState<number[]>([]);
+  const [loading, setLoading] = useState(true);
+  useEffect(() => {
+    let cancelled = false;
+    const cached = _sparklineCache.get(code);
+    if (cached && Date.now() - cached.ts < SPARKLINE_TTL) {
+      setPoints(cached.data);
+      setLoading(false);
+      return;
+    }
+    fetch(`/api/stock/kline?code=${encodeURIComponent(code)}&period=day&limit=5`)
+      .then(r => r.ok ? r.json() : { data: [] })
+      .then(j => {
+        if (cancelled) return;
+        const closes: number[] = (j?.data || []).map((b: any) => Number(b.close)).filter((n: number) => !isNaN(n) && n > 0);
+        if (closes.length >= 2) {
+          _sparklineCache.set(code, { data: closes, ts: Date.now() });
+          setPoints(closes);
+        } else {
+          setPoints([]);
+        }
+        setLoading(false);
+      })
+      .catch(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [code]);
+
+  if (loading) {
+    return <div className="h-6 flex items-center justify-center text-[10px] text-slate-600">...</div>;
+  }
+  if (points.length < 2) {
+    return <div className="h-6 flex items-center justify-center text-[10px] text-slate-600">—</div>;
+  }
+  const W = 80, H = 24;
+  const min = Math.min(...points);
+  const max = Math.max(...points);
+  const range = max - min || 1;
+  const stepX = W / (points.length - 1);
+  const path = points.map((y, i) => {
+    const x = i * stepX;
+    const ny = H - ((y - min) / range) * H;
+    return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${ny.toFixed(1)}`;
+  }).join(' ');
+  const isUp = points[points.length - 1] >= points[0];
+  const stroke = isUp ? '#fb7185' : '#34d399'; // A 股：涨红跌绿
+  return (
+    <svg width={W} height={H} className="block">
+      <path d={path} fill="none" stroke={stroke} strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+      <circle cx={0} cy={H - ((points[0] - min) / range) * H} r="1.5" fill={stroke} />
+      <circle cx={(points.length - 1) * stepX} cy={H - ((points[points.length - 1] - min) / range) * H} r="2" fill={stroke} />
+    </svg>
+  );
+}
+
 
 // ==================== ④ 模拟交易 ====================
 
@@ -651,3 +872,128 @@ export function SimulatorSnapshot() {
   );
 }
 
+
+
+// ==================== 状态备份导入导出 ====================
+
+function SimulatorBackupPanel({ onChanged }: { onChanged?: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState('');
+  const [msgKind, setMsgKind] = useState<'ok' | 'err'>('ok');
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  async function handleExport() {
+    setBusy(true);
+    setMsg('');
+    try {
+      const res = await fetch('/api/quant/simulator-state', {
+        method: 'POST',
+        credentials: 'include',
+      });
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        throw new Error(j.error || `HTTP ${res.status}`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      // 优先用服务器返回的 filename
+      const cd = res.headers.get('Content-Disposition') || '';
+      const m = cd.match(/filename="([^"]+)"/);
+      a.download = m ? m[1] : `quant-state-${Date.now()}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setMsg('✅ 已导出');
+      setMsgKind('ok');
+      setTimeout(() => setMsg(''), 2000);
+    } catch (err: any) {
+      setMsg(`❌ 导出失败：${err.message}`);
+      setMsgKind('err');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleImportClick() {
+    fileInputRef.current?.click();
+  }
+
+  async function handleImportFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';  // 清空，允许重新选同一文件
+    if (!file) return;
+    if (!file.name.endsWith('.json')) {
+      setMsg('❌ 请选择 .json 文件');
+      setMsgKind('err');
+      return;
+    }
+    if (!confirm('导入会覆盖/合并当前账户的服务器状态。\n点击"确定"开始导入。')) return;
+    setBusy(true);
+    setMsg('');
+    try {
+      const text = await file.text();
+      const payload = JSON.parse(text);
+      const state = payload?.state;
+      if (!state || !state.userId) {
+        throw new Error('文件格式不正确：缺少 state.userId');
+      }
+      const strategy = confirm('合并到当前账户？\n- 点"取消"= 覆盖当前账户\n- 点"确定"= 合并（保留现有订单/成交）') ? 'merge' : 'overwrite';
+      const res = await fetch('/api/quant/simulator-state', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ state, mergeStrategy: strategy }),
+      });
+      const j = await res.json();
+      if (!j.success) throw new Error(j.error || '导入失败');
+      setMsg(`✅ ${j.message}，刷新中…`);
+      setMsgKind('ok');
+      setTimeout(() => {
+        onChanged?.();
+      }, 600);
+    } catch (err: any) {
+      setMsg(`❌ 导入失败：${err.message}`);
+      setMsgKind('err');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="relative flex items-center gap-1">
+      <button
+        onClick={handleExport}
+        disabled={busy}
+        title="导出当前账户的全部状态（账户/持仓/订单/成交）"
+        className="text-[10px] px-2 py-1 rounded border border-slate-700 hover:border-blue-500 text-slate-300 hover:text-blue-400 disabled:opacity-50 flex items-center gap-1 transition-colors"
+      >
+        ⬇ 导出
+      </button>
+      <button
+        onClick={handleImportClick}
+        disabled={busy}
+        title="从 JSON 文件恢复状态（需用同一个用户的邀请码登录）"
+        className="text-[10px] px-2 py-1 rounded border border-slate-700 hover:border-amber-500 text-slate-300 hover:text-amber-400 disabled:opacity-50 flex items-center gap-1 transition-colors"
+      >
+        ⬆ 导入
+      </button>
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".json,application/json"
+        onChange={handleImportFile}
+        style={{ display: 'none' }}
+      />
+      {msg && (
+        <span className={`absolute top-full right-0 mt-1 text-[10px] px-2 py-0.5 rounded whitespace-nowrap z-50 ${
+          msgKind === 'ok' ? 'bg-emerald-900/80 text-emerald-200' : 'bg-red-900/80 text-red-200'
+        }`}>
+          {msg}
+        </span>
+      )}
+    </div>
+  );
+}

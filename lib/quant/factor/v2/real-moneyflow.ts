@@ -113,7 +113,7 @@ export async function fetchMainNetInflowBatch(
   days = 60
 ): Promise<Map<string, RealMoneyFlow[]>> {
   const result = new Map<string, RealMoneyFlow[]>();
-  const CONCURRENCY = 3;
+  const CONCURRENCY = 12;
   for (let i = 0; i < codes.length; i += CONCURRENCY) {
     const batch = codes.slice(i, i + CONCURRENCY);
     const results = await Promise.all(
@@ -122,9 +122,9 @@ export async function fetchMainNetInflowBatch(
     for (const { code, flows } of results) {
       result.set(code, flows);
     }
-    // 每批间隔 500ms，避免触发 API 限流
+    // 每批间隔 200ms，避免触发 API 限流
     if (i + CONCURRENCY < codes.length) {
-      await new Promise(r => setTimeout(r, 500));
+      await new Promise(r => setTimeout(r, 200));
     }
   }
   return result;

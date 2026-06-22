@@ -96,6 +96,10 @@ export class LiveSimulator {
   // P1-1 修复：实时报价缓存（用于 fillOrder/processOrderBook/止损检查，不再用 random）
   private realtimeCache: Map<string, { price: number; timestamp: number }> = new Map();
 
+  /** 信号历史（用于给用户推送提醒） */
+  private signalHistory: Signal[] = [];
+  private readonly MAX_SIGNAL_HISTORY = 50;
+
   // ==================== Phase 1 新增：高级风控 ====================
   /** 高级止损止盈管理器（ATR动态止损 + 移动止盈 + 时间止损） */
   private advancedStopManager: AdvancedPositionManager;
@@ -288,31 +292,38 @@ export class LiveSimulator {
     this.log('info', `开始预加载 ${this.tradingCodes.length} 支股票历史K线...`);
     const end = Date.now();
     const start = end - 90 * 24 * 60 * 60 * 1000; // 90天
+    const BATCH_SIZE = 10; // 每批并发 10 只
 
-    for (const code of this.tradingCodes) {
-      try {
-        const kbars = await dataSourceManager.getKBar(code, start, end);
-        kbars.sort((a, b) => a.timestamp - b.timestamp);
-        const strategy = this.strategies.get(code);
-        const ensemble = this.ensembles.get(code);
-        if (strategy && kbars.length > 0) {
-          strategy.updateBars(kbars);
-          this.log('info', `  ${code}: 加载 ${kbars.length} 根K线 → ${strategy.name}`);
-        }
-        if (ensemble && kbars.length > 0) {
-          ensemble.updateBars(kbars);
-          this.log('info', `  ${code}: 加载 ${kbars.length} 根K线 → ${ensemble.name}`);
-        }
-        // 缓存K线用于高级止损计算和市场状态分析
-        if (kbars.length > 0) {
-          this.kbarsCache.set(code, kbars);
-          // 同时更新市场分类器
-          this.marketClassifier.updateBars(kbars);
-        }
-      } catch (e) {
-        this.log('warn', `  ${code}: 历史K线加载失败`);
+    for (let i = 0; i < this.tradingCodes.length; i += BATCH_SIZE) {
+      const batch = this.tradingCodes.slice(i, i + BATCH_SIZE);
+      const results = await Promise.allSettled(
+        batch.map(async (code) => {
+          const kbars = await dataSourceManager.getKBar(code, start, end);
+          kbars.sort((a, b) => a.timestamp - b.timestamp);
+          const strategy = this.strategies.get(code);
+          const ensemble = this.ensembles.get(code);
+          if (strategy && kbars.length > 0) {
+            strategy.updateBars(kbars);
+            this.log('info', `  ${code}: 加载 ${kbars.length} 根K线 → ${strategy.name}`);
+          }
+          if (ensemble && kbars.length > 0) {
+            ensemble.updateBars(kbars);
+            this.log('info', `  ${code}: 加载 ${kbars.length} 根K线 → ${ensemble.name}`);
+          }
+          // 缓存K线用于高级止损计算和市场状态分析
+          if (kbars.length > 0) {
+            this.kbarsCache.set(code, kbars);
+            // 同时更新市场分类器
+            this.marketClassifier.updateBars(kbars);
+          }
+        })
+      );
+      const failed = results.filter(r => r.status === 'rejected').length;
+      if (failed > 0) {
+        this.log('warn', `  批次 ${i / BATCH_SIZE + 1}: ${failed} 只加载失败`);
       }
     }
+    this.log('info', `预加载完成: ${this.tradingCodes.length} 支股票`);
   }
 
   // ==================== 更新循环 ====================
@@ -405,6 +416,11 @@ export class LiveSimulator {
               // 组合信号详细日志
               const subInfo = es.subSignals.map(s => `${s.strategyName}:${s.direction}`).join(' | ');
               this.log('signal', `[${es.mode}] ${code} → ${es.direction} (${es.reason}) | 子信号: ${subInfo}`);
+              // IC 滚动权重日志（每天第一次输出）
+              if (es.mode === 'weighted' || es.mode === 'voting') {
+                const dw = ensemble.getDynamicWeights();
+                this.log('info', `[EnsembleWeights] ${code}: ${dw.map(w => `${w.name}=WR${(w.winRate*100).toFixed(0)}%/IC${(w.ic*100).toFixed(0)}%`).join(', ')}`);
+              }
             }
           } else if (strategy) {
             // 单策略驱动
@@ -989,9 +1005,19 @@ export class LiveSimulator {
   }
 
   private notifySignal(signal: Signal): void {
+    // 保存到历史（用于推送提醒）
+    this.signalHistory.push(signal);
+    if (this.signalHistory.length > this.MAX_SIGNAL_HISTORY) {
+      this.signalHistory.splice(0, this.signalHistory.length - this.MAX_SIGNAL_HISTORY);
+    }
     if (this.onSignalCallback) {
       this.onSignalCallback(signal);
     }
+  }
+
+  /** 获取信号历史 */
+  getSignalHistory(): Signal[] {
+    return [...this.signalHistory];
   }
 
   private notifyAccount(): void {
@@ -1048,6 +1074,7 @@ export class LiveSimulator {
     this.currentRegime = 'uncertain';
     this.advancedStopManager.clearAll();
     this.lastEquityRecordedDay = null;
+    this.tradingCodes = [];
 
     const cash = initialCash || 1000000;
     this.account = {
@@ -1061,6 +1088,35 @@ export class LiveSimulator {
     this.riskEngine = new RiskEngine(cash);
     this.riskEngine.resetDaily();
     this.positionSizer.updateBalance(cash);
+  }
+
+  /**
+   * 同步盯盘列表到交易池（盯盘即交易池）
+   * 新增的股票自动注册默认策略，移除的自动从引擎删除
+   */
+  syncCodes(codes: string[]): void {
+    const oldSet = new Set(this.tradingCodes);
+    const newSet = new Set(codes);
+
+    // 移除不在新列表中的股票
+    for (const code of this.tradingCodes) {
+      if (!newSet.has(code)) {
+        this.removeStrategy(code);
+      }
+    }
+
+    // 添加新股票（注册默认 dynamic ensemble）
+    for (const code of codes) {
+      if (!oldSet.has(code)) {
+        const ensemble = createDynamicEnsemble();
+        this.addEnsemble(code, ensemble);
+      }
+    }
+
+    // 记录策略类型
+    (this as any).currentEnsembleType = 'dynamic';
+
+    this.log('info', `盯盘同步: 交易池 ${codes.length} 只股票`);
   }
 
   /** Bug2 fix: 注入 accountId（restore 时调用），使成交时能将 buyDate 写入 db.positions */
@@ -1177,6 +1233,9 @@ export class LiveSimulator {
 
     // 恢复自动驾驶状态（必须先于 addStrategy 调用）
     this.isAutoPilot = autoPilot;
+    // 记录策略类型（用于持久化）
+    if (strategyType) (this as any).currentStrategyType = strategyType;
+    if (ensembleType) (this as any).currentEnsembleType = ensembleType;
 
     // 添加策略
     // P0 配套修复：持久化数据中 strategyType/ensembleType 可能都是 undefined（之前手动下单没经过 start），

@@ -34,6 +34,7 @@ import type { ScoreDetailStock } from '@/components/quant/score-detail-modal';
 import { TodayRecommendations } from '@/components/quant/today-recommendations';
 import { SimulatorSnapshot } from '@/components/quant/simulator-snapshot';
 import { AutoPilotProvider, useAutoPilot, SimOrder } from '@/components/quant/auto-pilot-provider';
+import { SignalReminder } from '@/components/quant/signal-reminder';
 
 // 类型（移入新文件后，保留供当前页面组件使用）
 // ==================== 类型 ====================
@@ -517,9 +518,17 @@ function WatchlistMonitor({ onGoPro, onShowDetail }: { onGoPro: (tab: string) =>
   // 加载自选股 + 实时行情
   const refresh = useCallback(async () => {
     try {
-      // 1. 从 localStorage 读自选股（先用旧版 key 兼容，后续可换 Dexie）
-      const raw = localStorage.getItem('quant_watchlist');
-      const codes: { code: string; name: string }[] = raw ? JSON.parse(raw) : [];
+      // 1. 从服务端加载盯盘列表（新设备上可同步），本地做缓存
+      const { loadWatchlist } = await import('@/lib/quant/watchlist-sync');
+      const codes = await loadWatchlist();
+      // 盯盘即交易池：加载时同步到自动驾驶引擎
+      if (codes.length > 0) {
+        fetch('/api/simulator', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'syncWatchlist', codes: codes.map(c => c.code) }),
+        }).catch(() => {});
+      }
       if (codes.length === 0) { setItems([]); setLoading(false); return; }
 
       // 2. 拉实时行情
@@ -530,12 +539,65 @@ function WatchlistMonitor({ onGoPro, onShowDetail }: { onGoPro: (tab: string) =>
         json.data.forEach((q: any) => { map[q.code] = q; });
         const newItems = codes.map(c => {
           const q = map[c.code];
-          if (!q) return { code: c.code, name: c.name, price: 0, changePercent: 0, volume: 0, amount: 0, signal: 'neutral' as const };
-          // 简单信号：涨 > 3% 标记 buy，< -3% 标记 sell
-          let signal: 'buy' | 'sell' | 'neutral' = 'neutral';
-          let signalReason = '横盘';
-          if (q.changePercent > 3) { signal = 'buy'; signalReason = '强势上涨'; }
-          else if (q.changePercent < -3) { signal = 'sell'; signalReason = '明显下跌'; }
+          if (!q) return { code: c.code, name: c.name, price: 0, changePercent: 0, volume: 0, amount: 0, signal: 'neutral' as const, signalReason: '暂无数据' };
+          // v3.0.3：多因子综合信号 — 涨跌幅 + 日内位置 + 量价配合
+          const chg = q.changePercent;
+          const pos = q.high !== q.low ? (q.price - q.low) / (q.high - q.low) : 0.5;  // 日内位置 0~1
+          const vol = q.volume || 0;
+
+          // ① 涨跌幅评分 ±5
+          let score = (chg / 3) * 5;
+          score = Math.max(-5, Math.min(5, score));
+
+          // ② 日内位置修正 ±2：位置 >0.75 偏强, <0.25 偏弱
+          const posScore = (pos - 0.5) * 4;  // 0→-2, 0.5→0, 1→+2
+          score += posScore;
+
+          // ③ 量价配合 ±1
+          let volNote = '';
+          if (chg > 1.5 && vol > 500000) { score += 1; volNote = '放量上涨'; }
+          else if (chg > 1.5 && vol < 30000) { score -= 0.5; volNote = '无量上涨'; }
+          else if (chg < -1.5 && vol > 500000) { score -= 1; volNote = '放量下跌'; }
+          else if (chg < -1.5 && vol < 30000) { score += 0.5; volNote = '无量下跌'; }
+          else { volNote = vol > 300000 ? '成交活跃' : vol < 30000 ? '成交清淡' : ''; }
+
+          // ④ 极端涨速修正：涨/跌 >7% 过度反应风险
+          let extremeNote = '';
+          if (chg > 7) { score -= 0.5; extremeNote = '涨幅过大·警惕回调'; }
+          else if (chg < -7) { score += 0.5; extremeNote = '跌幅过大·警惕反弹'; }
+
+          // 综合判定
+          let signal: 'buy' | 'sell' | 'neutral';
+          let signalReason: string;
+          if (score >= 3) {
+            signal = 'buy';
+            signalReason = [
+              score >= 5 ? '强烈看多' : '偏多',
+              `涨幅${chg > 0 ? '+' : ''}${chg.toFixed(2)}%`,
+              posScore > 0.5 ? '日内强势' : '',
+              volNote,
+              extremeNote,
+            ].filter(Boolean).join(' · ');
+          } else if (score <= -3) {
+            signal = 'sell';
+            signalReason = [
+              score <= -5 ? '强烈看空' : '偏空',
+              `跌幅${chg.toFixed(2)}%`,
+              posScore < -0.5 ? '日内弱势' : '',
+              volNote,
+              extremeNote,
+            ].filter(Boolean).join(' · ');
+          } else {
+            signal = 'neutral';
+            const parts: string[] = ['观望'];
+            if (Math.abs(chg) > 1) parts.push(`涨跌幅${chg > 0 ? '+' : ''}${chg.toFixed(2)}%`);
+            if (posScore > 0.3) parts.push('日内偏强');
+            else if (posScore < -0.3) parts.push('日内偏弱');
+            if (volNote) parts.push(volNote);
+            if (extremeNote) parts.push(extremeNote);
+            signalReason = parts.join(' · ');
+          }
+
           return { code: c.code, name: c.name, price: q.price, changePercent: q.changePercent, volume: q.volume, amount: q.amount, signal, signalReason };
         });
         setItems(newItems);
@@ -564,6 +626,7 @@ function WatchlistMonitor({ onGoPro, onShowDetail }: { onGoPro: (tab: string) =>
       const existing: { code: string; name: string; addedAt?: number }[] = raw ? JSON.parse(raw) : [];
       const next = existing.filter(c => c.code !== code);
       localStorage.setItem('quant_watchlist', JSON.stringify(next));
+      import('@/lib/quant/watchlist-sync').then(m => m.saveWatchlist(next));
       // 立即从本地状态移除（不必等下一次轮询）
       setItems(prev => prev.filter(it => it.code !== code));
       // 广播给其他组件（②今日推荐的 inWatchlist 标记会用这个事件刷新）
@@ -582,6 +645,7 @@ function WatchlistMonitor({ onGoPro, onShowDetail }: { onGoPro: (tab: string) =>
       const existing: { code: string; name: string; addedAt?: number }[] = raw ? JSON.parse(raw) : [];
       const removedCodes = existing.map(c => c.code);
       localStorage.setItem('quant_watchlist', JSON.stringify([]));
+      import('@/lib/quant/watchlist-sync').then(m => m.saveWatchlist([]));
       setItems([]);
       window.dispatchEvent(new CustomEvent('quant:watchlist-changed', { detail: { codes: removedCodes, action: 'remove' } }));
     } catch (e) {
@@ -639,6 +703,7 @@ function WatchlistMonitor({ onGoPro, onShowDetail }: { onGoPro: (tab: string) =>
       }
       existing.push({ code: s.code, name: s.name, addedAt: Date.now() });
       localStorage.setItem('quant_watchlist', JSON.stringify(existing));
+      import('@/lib/quant/watchlist-sync').then(m => m.saveWatchlist(existing));
       // 广播事件让其他组件刷新 inWatchlist 标记
       window.dispatchEvent(new CustomEvent('quant:watchlist-changed', { detail: { codes: [s.code], action: 'add' } }));
       // 刷新当前列表
@@ -809,11 +874,14 @@ function WatchlistMonitor({ onGoPro, onShowDetail }: { onGoPro: (tab: string) =>
                   <div className="text-xs text-slate-500">{item.code}</div>
                 </div>
                 <div className="flex items-start gap-1.5">
-                  <div className={`text-xs px-2 py-0.5 rounded-full ${
-                    item.signal === 'buy' ? 'bg-rose-900/50 text-rose-300' :
-                    item.signal === 'sell' ? 'bg-emerald-900/50 text-emerald-300' :
-                    'bg-slate-800 text-slate-400'
-                  }`}>
+                  <div
+                    className={`text-xs px-2 py-0.5 rounded-full cursor-default ${
+                      item.signal === 'buy' ? 'bg-rose-900/50 text-rose-300' :
+                      item.signal === 'sell' ? 'bg-emerald-900/50 text-emerald-300' :
+                      'bg-slate-800 text-slate-400'
+                    }`}
+                    title={item.signalReason}
+                  >
                     {item.signal === 'buy' ? '↑ 多' : item.signal === 'sell' ? '↓ 空' : '— 观望'}
                   </div>
                   <button
@@ -1101,10 +1169,10 @@ function RiskSettingsPanel() {
 
 // ==================== ④b v1 vs v2 因子模型回测对比 ====================
 // 接受 initialLookback/initialTopN 让 ② 区"回测验证推荐"按钮能预填参数
-export function V1VsV2BacktestPanel({
+export function BacktestPanel({
   initialLookback,
   initialTopN,
-  title = 'v1 vs v2 因子模型回测对比',  // 不带图标，外层统一加 ⚔️
+  title = 'v2 因子模型回测',
 }: {
   initialLookback?: number;
   initialTopN?: number;
@@ -1115,8 +1183,8 @@ export function V1VsV2BacktestPanel({
   const [error, setError] = useState<string | null>(null);
   const [lookbackDays, setLookbackDays] = useState(initialLookback ?? 20);
   const [topN, setTopN] = useState(initialTopN ?? 10);
-  const [poolSize, setPoolSize] = useState(200);
-  const [v2Short, setV2Short] = useState(true);
+  const [poolSize, setPoolSize] = useState(240);
+  const [longShort, setLongShort] = useState(true);
   const [expanded, setExpanded] = useState(true);
 
   const runBacktest = async () => {
@@ -1127,7 +1195,7 @@ export function V1VsV2BacktestPanel({
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), 90_000);
     try {
-      const res = await fetch(`/api/stock/backtest-v1-vs-v2?lookbackDays=${lookbackDays}&topN=${topN}&poolSize=${poolSize}&v2Short=${v2Short}&_t=${Date.now()}`, { signal: ctrl.signal });
+      const res = await fetch(`/api/stock/backtest?lookbackDays=${lookbackDays}&topN=${topN}&poolSize=${poolSize}&longShort=${longShort}&_t=${Date.now()}`, { signal: ctrl.signal });
       const json = await res.json();
       if (json.error) throw new Error(json.error);
       setResult(json);
@@ -1144,19 +1212,18 @@ export function V1VsV2BacktestPanel({
   };
 
   return (
-    <section id="section-v1v2-backtest" className="mb-6 bg-gradient-to-br from-indigo-950/50 to-purple-950/30 border border-indigo-800/40 rounded-xl p-4 scroll-mt-20">
+    <section id="section-backtest" className="mb-6 bg-gradient-to-br from-indigo-950/50 to-purple-950/30 border border-indigo-800/40 rounded-xl p-4 scroll-mt-20">
       <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
         <h2 className="text-base font-semibold text-indigo-200 flex items-center gap-2">
-          <span>⚔️</span> {title}
+          <span>📊</span> {title}
         </h2>
         <div className="flex items-center gap-2">
-          {/* 「回到 ② 今日推荐」快捷入口：从回测结果回到推荐区 */}
           <button
             onClick={() => {
               document.getElementById('section-today-recommendations')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
             }}
             className="text-xs px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg flex items-center gap-1 border border-slate-700"
-            title="回到 ② 今日推荐（看今日 Top 10 + 用 ② 区按钮推到交易池 / 开启自驾）"
+            title="回到 ② 今日推荐"
           >
             <span>↑</span> 回到 ② 推荐
           </button>
@@ -1171,8 +1238,7 @@ export function V1VsV2BacktestPanel({
 
       {expanded && <>
         <p className="text-[11px] text-slate-400 mb-3">
-          用历史 N 天 K 线 + 财务数据，每天跑 v1（3-pillar）和 v2（8 大类 + 中性化）取各自 Top {topN}，等权持仓 1 天（T+1），次日开盘计算收益。
-          v2 可选 long-short（多空对冲，理论最大能力）。真实回测，无未来函数。基准：沪深 300。
+          用历史 N 天 K 线 + 财务数据，每天跑 v2 模型（8 大类因子 + 横截面百分位 + 行业/市值中性化）取 Top {topN} 做多 + Bottom {topN} 做空（可选），等权持仓 1 天（T+1），次日开盘计算收益。真实回测，无未来函数。基准：沪深 300。
         </p>
 
         <div className="flex items-center gap-3 mb-3 text-xs flex-wrap">
@@ -1197,9 +1263,9 @@ export function V1VsV2BacktestPanel({
               onChange={e => setPoolSize(parseInt(e.target.value))}
               className="bg-slate-800 border border-slate-700 rounded px-2 py-1 text-slate-200"
             >
-              <option value={50}>50 只</option>
-              <option value={100}>100 只</option>
-              <option value={200}>200 只（推荐）</option>
+              <option value={240}>240 只（推荐）</option>
+              <option value={300}>300 只</option>
+              <option value={200}>200 只（快速）</option>
             </select>
           </label>
           <label className="flex items-center gap-1.5 text-slate-300">
@@ -1214,14 +1280,14 @@ export function V1VsV2BacktestPanel({
               <option value={15}>15</option>
             </select>
           </label>
-          <label className="flex items-center gap-1.5 text-slate-300" title="v2 long-short：Top N 做多 + Bottom N 做空（市场中性，A 股融券有限，仅作理论参考）">
+          <label className="flex items-center gap-1.5 text-slate-300" title="long-short：Top N 做多 + Bottom N 做空（市场中性，A 股融券有限，仅作理论参考）">
             <input
               type="checkbox"
-              checked={v2Short}
-              onChange={e => setV2Short(e.target.checked)}
+              checked={longShort}
+              onChange={e => setLongShort(e.target.checked)}
               className="w-3.5 h-3.5 cursor-pointer"
             />
-            v2 多空对冲
+            多空对冲
           </label>
           <button
             onClick={runBacktest}
@@ -1246,30 +1312,16 @@ export function BacktestResultView({ result }: { result: any }) {
   if (!result || !result.daily || result.daily.length === 0) {
     return <p className="text-xs text-slate-500">无数据</p>;
   }
-  const { daily, v1Stats, v2Stats, v2LongStats, v2LongShortStats, benchStats, consensusHits, totalDays, startDate, endDate, warnings, ms, config } = result;
-  const showShort = !!v2LongShortStats;
-
-  // 找出赢家（在所有模型中）
-  const candidates: { name: string; stats: any; color: string }[] = [
-    { name: 'v1 long-only', stats: v1Stats, color: 'amber' },
-    { name: 'v2 long-only', stats: v2LongStats || v2Stats, color: 'emerald' },
-  ];
-  if (showShort) candidates.push({ name: 'v2 long-short', stats: v2LongShortStats, color: 'cyan' });
-  candidates.push({ name: '沪深 300', stats: benchStats, color: 'slate' });
-
-  const sortedByReturn = [...candidates].sort((a, b) => b.stats.totalReturn - a.stats.totalReturn);
-  const winner = sortedByReturn[0];
-  const runnerUp = sortedByReturn[1];
-  const margin = Math.abs(winner.stats.totalReturn - runnerUp.stats.totalReturn);
+  const { daily, longStats, longShortStats, benchStats, totalDays, startDate, endDate, warnings, ms, config } = result;
+  const showShort = !!longShortStats;
 
   // 绘制权益曲线（用 SVG）
   const W = 600, H = 200;
-  const navKeys: { key: string; color: string; dash: string }[] = [
-    { key: 'v1Nav', color: '#fbbf24', dash: '' },
-    { key: 'v2LongNav', color: '#34d399', dash: '' },
+  const navKeys: { key: string; color: string; dash: string; label: string }[] = [
+    { key: 'longNav', color: '#34d399', dash: '', label: 'long' },
   ];
-  if (showShort) navKeys.push({ key: 'v2LongShortNav', color: '#22d3ee', dash: '' });
-  navKeys.push({ key: 'benchNav', color: '#94a3b8', dash: '4 4' });
+  if (showShort) navKeys.push({ key: 'longShortNav', color: '#22d3ee', dash: '', label: '多空' });
+  navKeys.push({ key: 'benchNav', color: '#94a3b8', dash: '4 4', label: '沪深300' });
 
   const allNavs = daily.flatMap((d: any) => navKeys.map(k => d[k.key]));
   const minNav = Math.min(...allNavs) * 0.998;
@@ -1286,28 +1338,16 @@ export function BacktestResultView({ result }: { result: any }) {
         <span>📅 {startDate} ~ {endDate}</span>
         <span>· {totalDays} 交易日</span>
         <span>· 股票池 {config?.poolSize || '?'}</span>
-        <span>· 共识 {consensusHits}/{totalDays} 天（重叠 ≥ 5）</span>
         <span>· ⏱ {(ms / 1000).toFixed(1)}s</span>
         {warnings.slice(0, 3).map((w: string, i: number) => (
           <span key={i} className="text-amber-500/70">· {w}</span>
         ))}
       </div>
 
-      {/* 胜者横幅 */}
-      <div className={`rounded-lg p-3 ${winner.name.includes('v1') ? 'bg-amber-900/30 border border-amber-700/40' : winner.name.includes('short') ? 'bg-cyan-900/30 border border-cyan-700/40' : 'bg-emerald-900/30 border border-emerald-700/40'}`}>
-        <div className="text-sm font-bold text-slate-200">
-          🏆 {winner.name} 跑赢 <span className="text-slate-400 ml-2">差距 {margin.toFixed(2)} pp（{totalDays} 天）</span>
-        </div>
-        <div className="text-[11px] text-slate-400 mt-1">
-          ⚠️ {totalDays < 30 ? '样本量过小，结果仅供参考' : '样本量尚可，趋势有意义'}。年化收益是几何推算，非真实可持续收益。
-        </div>
-      </div>
-
-      {/* 业绩对比卡（4 列：v1 / v2 long / v2 long-short / 基准）*/}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
-        <StatsCard label="v1 long" color="amber" stats={v1Stats} />
-        <StatsCard label="v2 long" color="emerald" stats={v2LongStats || v2Stats} />
-        {showShort ? <StatsCard label="v2 多空" color="cyan" stats={v2LongShortStats} /> : <StatsCard label="(多空关)" color="slate" stats={{ totalReturn: 0, maxDrawdown: 0, sharpe: 0, winRate: 0, volatility: 0, avgDailyReturn: 0, finalNav: 1 }} disabled />}
+      {/* 业绩卡（3 列：long / long-short / 基准）*/}
+      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]">
+        <StatsCard label="long-only" color="emerald" stats={longStats} />
+        {showShort ? <StatsCard label="多空对冲" color="cyan" stats={longShortStats} /> : <StatsCard label="(多空关)" color="slate" stats={{ totalReturn: 0, maxDrawdown: 0, sharpe: 0, winRate: 0, volatility: 0, avgDailyReturn: 0, finalNav: 1 }} disabled />}
         <StatsCard label="沪深 300" color="slate" stats={benchStats} />
       </div>
 
@@ -1316,15 +1356,11 @@ export function BacktestResultView({ result }: { result: any }) {
         <div className="text-xs text-slate-300 mb-2">📈 累计净值曲线</div>
         <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-44">
           <defs>
-            <linearGradient id="v1Grad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor="#fbbf24" stopOpacity="0.3" />
-              <stop offset="100%" stopColor="#fbbf24" stopOpacity="0" />
-            </linearGradient>
-            <linearGradient id="v2LGrad" x1="0" y1="0" x2="0" y2="1">
+            <linearGradient id="longGrad" x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="#34d399" stopOpacity="0.3" />
               <stop offset="100%" stopColor="#34d399" stopOpacity="0" />
             </linearGradient>
-            <linearGradient id="v2LSGrad" x1="0" y1="0" x2="0" y2="1">
+            <linearGradient id="lsGrad" x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="#22d3ee" stopOpacity="0.3" />
               <stop offset="100%" stopColor="#22d3ee" stopOpacity="0" />
             </linearGradient>
@@ -1335,39 +1371,37 @@ export function BacktestResultView({ result }: { result: any }) {
           ))}
         </svg>
         <div className="flex items-center justify-center gap-4 text-[10px] mt-1 flex-wrap">
-          <span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-amber-400"></span>v1 long</span>
-          <span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-emerald-400"></span>v2 long</span>
-          {showShort && <span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-cyan-400"></span>v2 多空</span>}
-          <span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-slate-400" style={{ borderTop: '1px dashed' }}></span>沪深300</span>
+          {navKeys.map(k => (
+            <span key={k.key} className="flex items-center gap-1">
+              <span className="w-3 h-0.5" style={{ backgroundColor: k.color, ...(k.dash ? { borderTop: '1px dashed ' + k.color, height: 0 } : {}) }}></span>
+              {k.label}
+            </span>
+          ))}
           <span className="flex items-center gap-1"><span className="w-3 h-0.5 bg-slate-500" style={{ borderTop: '1px dashed' }}></span>净值=1.0</span>
         </div>
       </div>
 
-      {/* Top 共识表 */}
+      {/* Top 持仓表 */}
       <div className="bg-slate-950/50 border border-slate-800 rounded-lg p-3">
-        <div className="text-xs text-slate-300 mb-2">🎯 最近 5 日 v1/v2 Top {config?.topN || 10} 持仓</div>
+        <div className="text-xs text-slate-300 mb-2">🎯 最近 5 日 Top {config?.topN || 10} 持仓</div>
         <div className="space-y-1 text-[10px] font-mono">
           {daily.slice(-5).reverse().map((d: any) => (
             <div key={d.date} className="flex items-center gap-2 text-slate-400">
               <span className="text-slate-500 w-20">{d.date.slice(5)}</span>
-              <span className="text-amber-400 w-32 truncate" title={d.v1Top.join(',')}>
-                v1: {d.v1Top.slice(0, 5).map((c: string) => c.slice(0, 6)).join(' ')}
+              <span className="text-emerald-400 flex-1 truncate" title={d.longTop.join(',')}>
+                ↑: {d.longTop.slice(0, 5).map((c: string) => c.slice(0, 6)).join(' ')}
               </span>
-              <span className="text-emerald-400 flex-1 truncate" title={d.v2Top.join(',')}>
-                v2↑: {d.v2Top.slice(0, 5).map((c: string) => c.slice(0, 6)).join(' ')}
-              </span>
-              {showShort && d.v2ShortTop?.length > 0 && (
-                <span className="text-cyan-400 w-32 truncate" title={d.v2ShortTop.join(',')}>
-                  v2↓: {d.v2ShortTop.slice(0, 5).map((c: string) => c.slice(0, 6)).join(' ')}
+              {showShort && d.shortTop?.length > 0 && (
+                <span className="text-cyan-400 w-32 truncate" title={d.shortTop.join(',')}>
+                  ↓: {d.shortTop.slice(0, 5).map((c: string) => c.slice(0, 6)).join(' ')}
                 </span>
               )}
-              <span className="text-slate-500">重 {d.v1Overlap}</span>
-              <span className={d.v1DailyReturn > 0 ? 'text-rose-400' : 'text-emerald-400'}>
-                {(d.v1DailyReturn * 100).toFixed(2)}%
+              <span className={d.longDailyReturn > 0 ? 'text-rose-400' : 'text-emerald-400'}>
+                {(d.longDailyReturn * 100).toFixed(2)}%
               </span>
               {showShort && (
-                <span className={d.v2LongShortDailyReturn > 0 ? 'text-rose-400' : 'text-emerald-400'}>
-                  ({(d.v2LongShortDailyReturn * 100).toFixed(2)}%)
+                <span className={d.longShortDailyReturn > 0 ? 'text-rose-400' : 'text-emerald-400'}>
+                  ({(d.longShortDailyReturn * 100).toFixed(2)}%)
                 </span>
               )}
             </div>
@@ -1408,227 +1442,6 @@ function StatRow({ label, value, positive }: { label: string; value: string; pos
       <span className="text-slate-500">{label}</span>
       <span className={`font-mono ${color}`}>{value}</span>
     </div>
-  );
-}
-
-// ==================== 持仓行（含迷你 sparkline + 加仓/减仓/清仓） ====================
-
-interface PositionRowPos {
-  code: string;
-  name?: string;
-  volume: number;
-  avgCost: number;
-  currentPrice: number;
-  unrealizedPnL: number;
-  unrealizedPnLPct: number;
-}
-
-function PositionRow({
-  pos,
-  acting,
-  onOrder,
-}: {
-  pos: PositionRowPos;
-  acting: boolean;
-  onOrder: (code: string, direction: 'long' | 'short', volume: number) => Promise<void>;
-}) {
-  // 单行持仓的可调股数（A 股 100 整数倍，默认 100）
-  const [vol, setVol] = useState<number>(100);
-  // 当前实时价（用于估算金额）
-  const price = pos.currentPrice;
-
-  const incVol = () => setVol(v => Math.min(99_900, v + 100));   // 上限 999 手
-  const decVol = () => setVol(v => Math.max(100, v - 100));
-
-  const handleBuy = () => onOrder(pos.code, 'long', vol);
-  const handleSell = () => onOrder(pos.code, 'short', vol);
-
-  // 清仓：弹 confirm（沿用项目"具体数字"确认模式，避免误操作）
-  const handleClear = () => {
-    const ok = window.confirm(
-      `🧹 确认清仓 ${pos.name || pos.code}？\n\n` +
-      `当前持仓：${pos.volume} 股\n` +
-      `最新价：¥${fmtPrice(price)}\n` +
-      `持仓市值：¥${fmtMoney(price * pos.volume)}\n` +
-      `浮盈/亏：${pos.unrealizedPnL >= 0 ? '+' : ''}¥${fmtMoney(Math.abs(pos.unrealizedPnL))}（${pos.unrealizedPnLPct >= 0 ? '+' : ''}${pos.unrealizedPnLPct.toFixed(2)}%）\n\n` +
-      `将按市价卖出全部 ${pos.volume} 股，确认执行？`
-    );
-    if (!ok) return;
-    onOrder(pos.code, 'short', pos.volume);
-  };
-
-  const sellExceedsHolding = vol > pos.volume;
-
-  return (
-    <div className={`bg-slate-950/40 border rounded-lg p-2.5 transition-all ${
-      acting ? 'border-cyan-700/60 bg-cyan-950/20' : 'border-slate-800/60'
-    }`}>
-      {/* 上排：股票信息 + sparkline + 实时价/盈亏 */}
-      <div className="flex items-center justify-between text-sm">
-        <div className="flex-1 min-w-0">
-          <div className="text-white font-medium truncate">{pos.name || pos.code}</div>
-          <div className="text-xs text-slate-500">{pos.code} · {pos.volume} 股 · 成本 {fmtPrice(pos.avgCost)}</div>
-        </div>
-        <div className="w-20 mx-2 shrink-0">
-          <MiniSparkline code={pos.code} />
-        </div>
-        <div className="text-right shrink-0">
-          <div className="text-white font-semibold">{fmtPrice(pos.currentPrice)}</div>
-          <div className={`text-xs font-bold flex items-center gap-1 justify-end ${pos.unrealizedPnL >= 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
-            <span>{pos.unrealizedPnL >= 0 ? '↑' : '↓'}</span>
-            <span>{fmtMoney(Math.abs(pos.unrealizedPnL))}</span>
-            <span className="text-[10px] opacity-80">({pos.unrealizedPnLPct >= 0 ? '+' : ''}{pos.unrealizedPnLPct.toFixed(2)}%)</span>
-          </div>
-        </div>
-      </div>
-
-      {/* 下排：股数步进器 + 买入/卖出/清仓 */}
-      <div className="flex items-center gap-2 mt-2 pt-2 border-t border-slate-800/40">
-        {/* 步进器 */}
-        <div className="flex items-center bg-slate-900 border border-slate-700/60 rounded overflow-hidden h-6">
-          <button
-            onClick={decVol}
-            disabled={acting || vol <= 100}
-            className="w-7 h-6 text-slate-300 hover:bg-slate-700 disabled:opacity-30 disabled:cursor-not-allowed text-sm leading-none"
-            title="减少 100 股"
-            type="button"
-          >
-            −
-          </button>
-          <input
-            type="number"
-            value={vol}
-            onChange={e => {
-              const n = parseInt(e.target.value || '0', 10);
-              if (isNaN(n)) { setVol(100); return; }
-              // 强制 100 整数倍（向上取整）
-              setVol(Math.max(100, Math.min(99_900, Math.ceil(n / 100) * 100)));
-            }}
-            disabled={acting}
-            className="w-14 h-6 text-center text-xs bg-transparent text-slate-200 border-x border-slate-700/60 focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none"
-            step={100}
-            min={100}
-            max={99900}
-            title="调整股数（100 整数倍）"
-          />
-          <button
-            onClick={incVol}
-            disabled={acting || vol >= 99_900}
-            className="w-7 h-6 text-slate-300 hover:bg-slate-700 disabled:opacity-30 disabled:cursor-not-allowed text-sm leading-none"
-            title="增加 100 股"
-            type="button"
-          >
-            +
-          </button>
-        </div>
-        <span className="text-[10px] text-slate-500 mr-0.5" title={`估算金额 ¥${(price * vol).toFixed(0)}`}>
-          ¥{(price * vol / 1000).toFixed(1)}k
-        </span>
-
-        {/* 买入 */}
-        <button
-          onClick={handleBuy}
-          disabled={acting}
-          className="flex-1 h-6 text-[11px] font-medium rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-40 disabled:cursor-not-allowed text-white flex items-center justify-center gap-1"
-          title={`按市价买入 ${vol} 股 ${pos.name || pos.code}（估算 ¥${(price * vol).toFixed(0)}）`}
-          type="button"
-        >
-          {acting ? <span className="animate-pulse">⏳</span> : <>🟢 买入</>}
-        </button>
-
-        {/* 卖出 */}
-        <button
-          onClick={handleSell}
-          disabled={acting || sellExceedsHolding}
-          className={`flex-1 h-6 text-[11px] font-medium rounded text-white flex items-center justify-center gap-1 disabled:cursor-not-allowed ${
-            sellExceedsHolding
-              ? 'bg-slate-700 opacity-40'
-              : 'bg-emerald-600 hover:bg-emerald-500'
-          } ${acting ? 'opacity-40' : ''}`}
-          title={sellExceedsHolding
-            ? `持仓仅 ${pos.volume} 股，无法卖出 ${vol} 股`
-            : `按市价卖出 ${vol} 股 ${pos.name || pos.code}`}
-          type="button"
-        >
-          {acting ? <span className="animate-pulse">⏳</span> : <>🔴 卖出</>}
-        </button>
-
-        {/* 清仓 */}
-        <button
-          onClick={handleClear}
-          disabled={acting}
-          className="h-6 w-7 text-[11px] font-medium rounded bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-slate-200 border border-slate-600 flex items-center justify-center"
-          title={`清仓全部 ${pos.volume} 股`}
-          type="button"
-        >
-          🧹
-        </button>
-      </div>
-    </div>
-  );
-}
-
-/**
- * 5日价格走势迷你 SVG 折线（80x24）
- * - 调用 /api/stock/kline?code=xxx&period=day&limit=5
- * - 缓存 5min（避免每 10s 重复请求）
- * - 涨=rose 红，跌=emerald 绿
- */
-const _sparklineCache = new Map<string, { data: number[]; ts: number }>();
-const SPARKLINE_TTL = 5 * 60 * 1000;
-
-function MiniSparkline({ code }: { code: string }) {
-  const [points, setPoints] = useState<number[]>([]);
-  const [loading, setLoading] = useState(true);
-  useEffect(() => {
-    let cancelled = false;
-    const cached = _sparklineCache.get(code);
-    if (cached && Date.now() - cached.ts < SPARKLINE_TTL) {
-      setPoints(cached.data);
-      setLoading(false);
-      return;
-    }
-    fetch(`/api/stock/kline?code=${encodeURIComponent(code)}&period=day&limit=5`)
-      .then(r => r.ok ? r.json() : { data: [] })
-      .then(j => {
-        if (cancelled) return;
-        const closes: number[] = (j?.data || []).map((b: any) => Number(b.close)).filter((n: number) => !isNaN(n) && n > 0);
-        if (closes.length >= 2) {
-          _sparklineCache.set(code, { data: closes, ts: Date.now() });
-          setPoints(closes);
-        } else {
-          setPoints([]);
-        }
-        setLoading(false);
-      })
-      .catch(() => { if (!cancelled) setLoading(false); });
-    return () => { cancelled = true; };
-  }, [code]);
-
-  if (loading) {
-    return <div className="h-6 flex items-center justify-center text-[10px] text-slate-600">...</div>;
-  }
-  if (points.length < 2) {
-    return <div className="h-6 flex items-center justify-center text-[10px] text-slate-600">—</div>;
-  }
-  const W = 80, H = 24;
-  const min = Math.min(...points);
-  const max = Math.max(...points);
-  const range = max - min || 1;
-  const stepX = W / (points.length - 1);
-  const path = points.map((y, i) => {
-    const x = i * stepX;
-    const ny = H - ((y - min) / range) * H;
-    return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${ny.toFixed(1)}`;
-  }).join(' ');
-  const isUp = points[points.length - 1] >= points[0];
-  const stroke = isUp ? '#fb7185' : '#34d399'; // A 股：涨红跌绿
-  return (
-    <svg width={W} height={H} className="block">
-      <path d={path} fill="none" stroke={stroke} strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
-      <circle cx={0} cy={H - ((points[0] - min) / range) * H} r="1.5" fill={stroke} />
-      <circle cx={(points.length - 1) * stepX} cy={H - ((points[points.length - 1] - min) / range) * H} r="2" fill={stroke} />
-    </svg>
   );
 }
 
@@ -1905,129 +1718,6 @@ function AutoTradeJournal() {
   );
 }
 
-// ==================== 状态备份导入导出 ====================
-
-function SimulatorBackupPanel({ onChanged }: { onChanged?: () => void }) {
-  const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState('');
-  const [msgKind, setMsgKind] = useState<'ok' | 'err'>('ok');
-  const fileInputRef = useRef<HTMLInputElement>(null);
-
-  async function handleExport() {
-    setBusy(true);
-    setMsg('');
-    try {
-      const res = await fetch('/api/quant/simulator-state', {
-        method: 'POST',
-        credentials: 'include',
-      });
-      if (!res.ok) {
-        const j = await res.json().catch(() => ({}));
-        throw new Error(j.error || `HTTP ${res.status}`);
-      }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      // 优先用服务器返回的 filename
-      const cd = res.headers.get('Content-Disposition') || '';
-      const m = cd.match(/filename="([^"]+)"/);
-      a.download = m ? m[1] : `quant-state-${Date.now()}.json`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      setMsg('✅ 已导出');
-      setMsgKind('ok');
-      setTimeout(() => setMsg(''), 2000);
-    } catch (err: any) {
-      setMsg(`❌ 导出失败：${err.message}`);
-      setMsgKind('err');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function handleImportClick() {
-    fileInputRef.current?.click();
-  }
-
-  async function handleImportFile(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    e.target.value = '';  // 清空，允许重新选同一文件
-    if (!file) return;
-    if (!file.name.endsWith('.json')) {
-      setMsg('❌ 请选择 .json 文件');
-      setMsgKind('err');
-      return;
-    }
-    if (!confirm('导入会覆盖/合并当前账户的服务器状态。\n点击"确定"开始导入。')) return;
-    setBusy(true);
-    setMsg('');
-    try {
-      const text = await file.text();
-      const payload = JSON.parse(text);
-      const state = payload?.state;
-      if (!state || !state.userId) {
-        throw new Error('文件格式不正确：缺少 state.userId');
-      }
-      const strategy = confirm('合并到当前账户？\n- 点"取消"= 覆盖当前账户\n- 点"确定"= 合并（保留现有订单/成交）') ? 'merge' : 'overwrite';
-      const res = await fetch('/api/quant/simulator-state', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify({ state, mergeStrategy: strategy }),
-      });
-      const j = await res.json();
-      if (!j.success) throw new Error(j.error || '导入失败');
-      setMsg(`✅ ${j.message}，刷新中…`);
-      setMsgKind('ok');
-      setTimeout(() => {
-        onChanged?.();
-      }, 600);
-    } catch (err: any) {
-      setMsg(`❌ 导入失败：${err.message}`);
-      setMsgKind('err');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <div className="relative flex items-center gap-1">
-      <button
-        onClick={handleExport}
-        disabled={busy}
-        title="导出当前账户的全部状态（账户/持仓/订单/成交）"
-        className="text-[10px] px-2 py-1 rounded border border-slate-700 hover:border-blue-500 text-slate-300 hover:text-blue-400 disabled:opacity-50 flex items-center gap-1 transition-colors"
-      >
-        ⬇ 导出
-      </button>
-      <button
-        onClick={handleImportClick}
-        disabled={busy}
-        title="从 JSON 文件恢复状态（需用同一个用户的邀请码登录）"
-        className="text-[10px] px-2 py-1 rounded border border-slate-700 hover:border-amber-500 text-slate-300 hover:text-amber-400 disabled:opacity-50 flex items-center gap-1 transition-colors"
-      >
-        ⬆ 导入
-      </button>
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept=".json,application/json"
-        onChange={handleImportFile}
-        style={{ display: 'none' }}
-      />
-      {msg && (
-        <span className={`absolute top-full right-0 mt-1 text-[10px] px-2 py-0.5 rounded whitespace-nowrap z-50 ${
-          msgKind === 'ok' ? 'bg-emerald-900/80 text-emerald-200' : 'bg-red-900/80 text-red-200'
-        }`}>
-          {msg}
-        </span>
-      )}
-    </div>
-  );
-}
 
 // 辅助：判断时间戳是否是今天
 function isToday(ts: number): boolean {
@@ -3039,6 +2729,7 @@ function AIDiagnosisPanel() {
     totalAssets: 0, totalPnL: 0, positions: [],
   });
   const [expanded, setExpanded] = useState(true);
+  const [snapshotStats, setSnapshotStats] = useState<any>(null);
 
   // 拉沪深 300
   useEffect(() => {
@@ -3513,7 +3204,6 @@ export default function QuantLitePage() {
     if (typeof localStorage === 'undefined') return 'v2';
     return (localStorage.getItem('quant_score_version') as 'v1' | 'v2') || 'v2';
   });
-  const [snapshotStats, setSnapshotStats] = useState<any>(null);
 
   return (
     <QuantCacheProvider>
@@ -3539,7 +3229,7 @@ export default function QuantLitePage() {
                 onGoPro={() => {}}
                 onShowDetail={(s) => setSelectedDetail(s)}
               /></ErrorBoundary>
-              <ErrorBoundary><V1VsV2BacktestPanel /></ErrorBoundary>
+              <ErrorBoundary><BacktestPanel /></ErrorBoundary>
               <ErrorBoundary><SimulatorSnapshot /></ErrorBoundary>
               <ErrorBoundary><EquityCurveChart /></ErrorBoundary>
               <ErrorBoundary><RiskSettingsPanel /></ErrorBoundary>
@@ -3548,6 +3238,7 @@ export default function QuantLitePage() {
               <ErrorBoundary><StrategyEffectiveness /></ErrorBoundary>
               <ErrorBoundary>
               <div data-section-target="autopilot">
+                <SignalReminder />
                 <AutoPilotDailyReport />
                 <AutoTradeJournal />
                 <WeeklyReview />

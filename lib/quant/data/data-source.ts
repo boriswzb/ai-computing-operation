@@ -36,7 +36,8 @@ class TuShareDataSource implements DataSource {
       const response = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(8_000)
       });
       const data = await response.json();
       return this.parseKBar(code, data);
@@ -139,6 +140,8 @@ class TuShareDataSource implements DataSource {
 class AkshareDataSource implements DataSource {
   name = 'Akshare';
   private baseUrl = 'https://push2.eastmoney.com';
+  private readonly FETCH_TIMEOUT = 8_000;
+  private readonly LOCAL_TIMEOUT = 5_000;
 
   async connect(): Promise<void> {
     console.log('[Akshare] 连接数据源...');
@@ -154,7 +157,9 @@ class AkshareDataSource implements DataSource {
 
     // 尝试本地 API 代理
     try {
-      const response = await fetch(`/api/stock/kline?code=${code}&start=${startStr}&end=${endStr}`);
+      const response = await fetch(`/api/stock/kline?code=${code}&start=${startStr}&end=${endStr}`, {
+        signal: AbortSignal.timeout(this.LOCAL_TIMEOUT)
+      });
       const json = await response.json();
       if (json.success && json.data && json.data.length > 0) {
         return json.data;
@@ -170,7 +175,7 @@ class AkshareDataSource implements DataSource {
     const url = `https://web.ifzq.gtimg.cn/appstock/app/kline/kline?_var=kline_day&param=${qqPrefix},day,,,100`;
 
     try {
-      const response = await fetch(url, { headers: { Referer: 'https://finance.qq.com' } });
+      const response = await fetch(url, { headers: { Referer: 'https://finance.qq.com' }, signal: AbortSignal.timeout(this.FETCH_TIMEOUT) });
       const text = await response.text();
       // 返回格式: kline_day={json}
       const jsonStr = text.split('=', 1)[1] || '{}';
@@ -217,7 +222,9 @@ class AkshareDataSource implements DataSource {
   async getRealtimeQuote(codes: string[]): Promise<RealtimeQuote[]> {
     // 尝试本地 API 代理 (同域，无 CORS 问题)
     try {
-      const response = await fetch(`/api/stock/realtime?codes=${codes.join(',')}`);
+      const response = await fetch(`/api/stock/realtime?codes=${codes.join(',')}`, {
+        signal: AbortSignal.timeout(this.LOCAL_TIMEOUT)
+      });
       const json = await response.json();
       if (json.success && json.data && json.data.length > 0) {
         return json.data;
@@ -237,7 +244,7 @@ class AkshareDataSource implements DataSource {
     const url = `https://qt.gtimg.cn/q=${qqCodes}`;
 
     try {
-      const response = await fetch(url);
+      const response = await fetch(url, { signal: AbortSignal.timeout(this.FETCH_TIMEOUT) });
       const buffer = await response.arrayBuffer();
       const text = new TextDecoder('gbk').decode(buffer);
       return this.parseTencentQuote(text, codes);

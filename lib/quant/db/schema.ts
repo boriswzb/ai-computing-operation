@@ -282,7 +282,8 @@ export interface DbFactorAnalysisSummary {
  * 个股因子评分快照（展示详情用）
  */
 export interface DbStockScore {
-  id: string;                       // 股票代码 + 周期 + 评分版本: `${code}_${period}_${scoreVersion}`
+  id: string;                       // `${userId}_${code}_${period}_${scoreVersion}`
+  userId: string;                   // 用户 ID，用于多用户数据隔离
   period: string;                   // 收益周期: 5d / 20d
   scoreVersion: 'v1' | 'v2';        // 评分系统版本：v1 = 3-pillar / v2 = 8 大类中性化
   date: string;                     // YYYYMMDD
@@ -295,6 +296,11 @@ export interface DbStockScore {
   moneyFlowScore: number;
   technicalScore: number;
   factorScores: string;             // JSON string of Record<string, number>
+  poolTags: string;                 // JSON string of string[]
+  /** 当前分析使用的候选池规模（240/500/1000） */
+  analysisPoolSize: number;
+  /** 行业分类 */
+  industry: string;
   regime: string;
   updatedAt: number;
 }

@@ -72,6 +72,7 @@ export interface SimulatorRuntimeConfig {
   strategyType?: string;
   ensembleType?: string;
   autoPilot: boolean;
+  watchlist: { code: string; name: string }[];
 }
 
 export interface SimulatorState {

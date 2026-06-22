@@ -26,6 +26,10 @@ export interface StockRow {
   technicalScore: number;
   // 综合分在候选池里的截面百分位（0-1；用于主流表"百分位"列）
   compositePct?: number;
+  // 池标签：该股票在 240/500/1000 只候选池中排名（如 ['240','500','1000']）
+  poolTags?: string[];
+  /** 所属行业 */
+  industry?: string;
 }
 
 interface StockTableProps {
@@ -55,6 +59,8 @@ interface StockTableProps {
   sparkline?: Record<string, number[]>;
   /** sparkline 列是否显示（默认 false） */
   showSparkline?: boolean;
+  /** 当前候选池规模，用于高亮对应的池标签 */
+  currentPoolSize?: number;
   /** 行点击回调（通用；lite 仅在股票名 cell 触发，pro 整行可点） */
   onRowClick?: (row: StockRow) => void;
   /** 综合分点击回调（独立于 onRowClick；点击综合分 cell 触发，与 K 线详情共存） */
@@ -131,6 +137,7 @@ export function StockTable({
   topPickThreshold,
   sparkline,
   showSparkline,
+  currentPoolSize,
   defaultSortBy,
   defaultSortDir = 'desc',
   historyHits,
@@ -237,11 +244,32 @@ export function StockTable({
             )}
           </div>
           <div className={`text-xs text-slate-500 ${variant === 'pro' ? 'font-mono' : ''}`}>{row.code}</div>
+          {row.industry && <div className="text-[10px] text-slate-600">{row.industry}</div>}
         </div>
         {watched && (
           <span className="text-[10px] px-1.5 py-0.5 bg-cyan-900/40 text-cyan-300 border border-cyan-700/50 rounded" title="已在自选股">
             📡 盯盘
           </span>
+        )}
+        {row.poolTags && row.poolTags.length > 0 && (
+          <div className="flex items-center gap-0.5">
+            {row.poolTags.map(tag => {
+              const isActive = currentPoolSize && parseInt(tag) === currentPoolSize;
+              return (
+                <span
+                  key={tag}
+                  className={`text-[9px] px-1 py-0.5 rounded ${
+                    isActive
+                      ? 'bg-indigo-600 text-white font-medium border border-indigo-500'
+                      : 'bg-indigo-900/40 text-indigo-400/70 border border-indigo-700/30'
+                  }`}
+                  title={`该股票在 ${tag} 只候选池中排名前 ${tag}`}
+                >
+                  {tag}
+                </span>
+              );
+            })}
+          </div>
         )}
       </div>
     );
@@ -463,5 +491,7 @@ export function toStockRow(s: any): StockRow {
     moneyFlowScore: s.moneyFlowScore ?? 0,
     technicalScore: s.technicalScore ?? 0,
     compositePct: s.compositePct,
+    poolTags: s.poolTags ?? [],
+    industry: s.industry ?? '',
   };
 }

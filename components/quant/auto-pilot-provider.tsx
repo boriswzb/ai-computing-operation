@@ -26,6 +26,7 @@ interface AutoPilotState {
   totalAssets: number;
   totalPnL: number;
   orders: SimOrder[];
+  signalHistory: { code: string; direction: string; strength: number; reason: string; timestamp: number }[];
   refresh: () => Promise<void>;
   setAutoPilot: (enabled: boolean) => Promise<boolean>;
 }
@@ -42,6 +43,7 @@ export function AutoPilotProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState({
     isRunning: false, isAutoPilot: false, tradingCodes: [] as string[],
     totalAssets: 0, totalPnL: 0, orders: [] as SimOrder[],
+    signalHistory: [] as { code: string; direction: string; strength: number; reason: string; timestamp: number }[],
   });
   const refreshRef = useRef<() => Promise<void>>(async () => {});
 
@@ -57,6 +59,7 @@ export function AutoPilotProvider({ children }: { children: React.ReactNode }) {
           totalAssets: json.data.account?.totalAssets || 0,
           totalPnL: json.data.account?.totalPnL || 0,
           orders: json.data.orders || [],
+          signalHistory: json.data.signalHistory || [],
         });
       }
     } catch { /* ignore */ }
@@ -84,6 +87,27 @@ export function AutoPilotProvider({ children }: { children: React.ReactNode }) {
     }
     prevOrderIdsRef.current = currentIds;
   }, [state.orders, state.tradingCodes, notifyEnabled]);
+
+  // 信号推送提醒（Browser Notification）
+  const prevSignalLenRef = useRef(0);
+  useEffect(() => {
+    if (!notifyEnabled || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+    const signals = state.signalHistory;
+    if (prevSignalLenRef.current > 0 && signals.length > prevSignalLenRef.current) {
+      const newSignals = signals.slice(0, signals.length - prevSignalLenRef.current);
+      // 只推送强度 >= 0.5 的信号
+      const strongSignals = newSignals.filter(s => s.strength >= 0.5);
+      if (strongSignals.length > 0) {
+        new Notification('📊 买卖信号提醒', {
+          body: strongSignals.map(s =>
+            `${s.direction === 'long' ? '🟢 买入' : '🔴 卖出'} ${s.code}（强度${(s.strength * 100).toFixed(0)}%）\n${s.reason}`
+          ).join('\n'),
+          tag: 'quant-signal',
+        });
+      }
+    }
+    prevSignalLenRef.current = signals.length;
+  }, [state.signalHistory, notifyEnabled]);
 
   const setAutoPilot = useCallback(async (enabled: boolean) => {
     try {

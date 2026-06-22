@@ -66,6 +66,7 @@ export async function GET() {
     const tradingCodes = liveSimulator.getTradingCodes();
     // P1-B：暴露策略注册数，前端用来判断是否显示"策略未注册"警告徽章
     const strategiesCount = liveSimulator.getStrategiesCount();
+    const signalHistory = liveSimulator.getSignalHistory().slice(-20).reverse();
 
     return NextResponse.json({
       success: true,
@@ -78,6 +79,7 @@ export async function GET() {
         isInviteUser: invited,
         tradingCodes,
         strategiesCount,
+        signalHistory,
       }
     });
   } catch (err: any) {
@@ -425,6 +427,42 @@ export async function POST(req: NextRequest) {
             settings: { stopLossPct, takeProfitPct, maxPositionPct, maxTotalPositions, enabled },
             changes: result.changes,
           }
+        });
+      }
+
+      // ── 盯盘同步：盯盘列表即交易池 ──
+      case 'syncWatchlist': {
+        const { codes } = params as { codes: string[] };
+        if (!Array.isArray(codes)) {
+          return NextResponse.json({ success: false, error: 'codes 必须是数组' }, { status: 400 });
+        }
+
+        // 如果引擎未运行，先启动
+        if (!liveSimulator.isActive()) {
+          liveSimulator.reset(1000000);
+          // 获取账户 ID
+          const userId = await resolveUserId();
+          const accountId = await simulatorPersistence.findOrCreateAccount(userId, 1000000);
+          liveSimulator.setAccountId(accountId);
+        }
+
+        // 同步盯盘到引擎
+        liveSimulator.syncCodes(codes);
+
+        // 如果引擎未启动，启动它
+        if (!liveSimulator.isActive()) {
+          await liveSimulator.start();
+          await dataSourceManager.setActiveSource('akshare');
+        }
+
+        // 持久化
+        const syncUserId = await resolveUserId();
+        syncAfter(syncUserId);
+
+        return NextResponse.json({
+          success: true,
+          message: `盯盘已同步：${codes.length} 只股票`,
+          data: { tradingCodes: liveSimulator.getTradingCodes(), isRunning: liveSimulator.isActive() }
         });
       }
 

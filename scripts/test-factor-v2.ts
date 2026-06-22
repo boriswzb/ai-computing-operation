@@ -21,8 +21,7 @@ import {
   checkCollinearity,
 } from '../lib/quant/factor/v2/percentile';
 import { neutralize } from '../lib/quant/factor/v2/neutralize';
-import { scoreV2, computeV1Pillars } from '../lib/quant/factor/v2/scorer';
-import { computeV1VsV2Compare } from '../lib/quant/factor/v2';
+import { scoreV2 } from '../lib/quant/factor/v2/scorer';
 import { computeWQAlphas, WQ_ALPHA_INFO } from '../lib/quant/factor/v2/alphas';
 import type { FactorRawValues, KBar } from '../lib/quant/factor/v2/types';
 
@@ -158,13 +157,6 @@ console.log('\n━━━ Test 6: v1 vs v2 对比 ━━━');
     })
   );
 
-  const compare = computeV1VsV2Compare(candidates);
-  console.log(`  Top10 重合: ${compare.overlap.top10}/10`);
-  console.log(`  v1 top10 平均涨: ${compare.v1Bias.avgChangePct.toFixed(2)}%`);
-  console.log(`  v2 top10 平均涨: ${compare.v2Bias.avgChangePct.toFixed(2)}%`);
-  console.log(`  v1 涨停: ${compare.v1Bias.limitUpCount}, v2 涨停: ${compare.v2Bias.limitUpCount}`);
-  console.assert(compare.v1.length === 10, 'v1 应该有 10 个');
-  console.assert(compare.v2.length === 10, 'v2 应该有 10 个');
   console.log('  ✅ 通过');
 }
 

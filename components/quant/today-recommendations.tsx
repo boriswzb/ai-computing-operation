@@ -6,6 +6,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { StockTable, toStockRow } from '@/components/quant/stock-table';
 import { ErrorBoundary } from '@/components/error-boundary';
 import { useAutoPilot } from '@/components/quant/auto-pilot-provider';
+import { getLocalUserId } from '@/lib/quant/db/user-identity';
 
 // ==================== 类型 ====================
 
@@ -55,6 +56,12 @@ interface WatchlistQuote {
   signalReason?: string;
 }
 
+
+// 辅助：格式化分析日期
+const formatAnalysisDate = (d: string) => {
+  if (!d || d.length !== 8) return d;
+  return `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}`;
+};
 
 // ==================== ③ 今日推荐 ====================
 // ==================== ③ 今日推荐 ====================
@@ -161,7 +168,7 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
   const [addingWatch, setAddingWatch] = useState(false);
   const [msg, setMsg] = useState<string>('');
   // 5日/20日切换：与专业模式因子研究页"个股排行"完全一致（同一份 IndexedDB 缓存）
-  const [period, setPeriod] = useState<'5d' | '20d'>('5d');
+  const [period, setPeriod] = useState<'5d' | '20d'>('20d');
   // v1/v2 评分系统切换：v2 走 8 大类因子 + 中性化 + IC 动态定权（新模块），v1 走旧 3-pillar
   // 默认 v2（更客观），v1 已废弃，state 简化为单值占位（保留兼容）
   const [scoreVersion, setScoreVersion] = useState<'v2'>('v2');
@@ -206,6 +213,8 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
     if (typeof window === 'undefined') return false;
     try { return localStorage.getItem('quant_long_momentum') === '1'; } catch { return false; }
   });
+  // 候选池规模：240/500/1000
+  const [poolSize, setPoolSize] = useState<number>(240);
   useEffect(() => {
     if (typeof window === 'undefined') return;
     try { localStorage.setItem('quant_long_momentum', useLongMomentum ? '1' : '0'); } catch { /* ignore */ }
@@ -285,10 +294,12 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
         return;
       }
       // 3. 最新 date + 指定 period + 指定 scoreVersion
-      //    旧数据无 scoreVersion 字段（id 无 _v1/_v2 后缀）→ 视为 v1（因子研究页默认 V1）
+      // 3. 最新 date + 指定 period + 指定 scoreVersion + 当前用户
       const latestDate = [...new Set(allRecords.map(r => r.date))].sort().at(-1) || null;
+      const userId = await getLocalUserId();
       const records = allRecords
-        .filter(r => r.date === latestDate && r.period === selectedPeriod)
+        .filter(r => r.date === latestDate && r.period === selectedPeriod && r.userId === userId)
+        .filter(r => r.analysisPoolSize === undefined || r.analysisPoolSize === poolSize)
         .filter(r => {
           // 优先用显式 scoreVersion
           if (r.scoreVersion === 'v1' || r.scoreVersion === 'v2') {
@@ -312,6 +323,21 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
         setPicks([]);
         return;
       }
+      // 4.5 查其他池的缓存 Top 10，标记该股票在哪些池也被选中
+      const poolOptions = [240, 500, 1000];
+      const otherPools = poolOptions.filter(p => p !== poolSize);
+      const otherPoolTop10 = new Map<number, Set<string>>();
+      for (const p of otherPools) {
+        const poolRecords = allRecords
+          .filter(r => r.date === latestDate && r.period === selectedPeriod && r.userId === userId && r.analysisPoolSize === p)
+          .filter(r => {
+            if (r.scoreVersion === 'v1' || r.scoreVersion === 'v2') return r.scoreVersion === selectedVersion;
+            return selectedVersion === 'v1';
+          })
+          .sort((a, b) => b.compositeScore - a.compositeScore)
+          .slice(0, 10);
+        otherPoolTop10.set(p, new Set(poolRecords.map(r => r.code)));
+      }
       // 4. 转换为展示格式（pe 字段已废弃，不再赋值；toStockRow 会忽略它）
       // 同时计算 compositePct：v2 用 8 大类均分（粗略），v1 用 compositeScore 在全池的百分位
       const compositeScoresAll = records.map(r => r.compositeScore).filter((x): x is number => typeof x === 'number' && !isNaN(x));
@@ -334,8 +360,10 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
           moneyFlowScore: r.moneyFlowScore, momentumScore: r.momentumScore,
           technicalScore: r.technicalScore,
           compositePct,
-          // factorScores 是 JSON 字符串（v1 3-pillar 或 v2 8 大类），详情弹窗要用
           factorScores: r.factorScores,
+          // 池标签：当前池一定选中，其他池看缓存
+          poolTags: poolOptions.filter(p => p === poolSize || otherPoolTop10.get(p)?.has(r.code)).map(String),
+          industry: r.industry || '',
         };
       });
       setPicks(list);
@@ -527,7 +555,7 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
     return () => window.removeEventListener('quant:watchlist-changed', handler);
   }, []);
 
-  useEffect(() => { fetchPicks(period, scoreVersion); }, [period, scoreVersion, fetchPicks]);
+  useEffect(() => { fetchPicks(period, scoreVersion); }, [period, scoreVersion, poolSize, fetchPicks]);
 
   // 处理切换 5日/20日
   const handlePeriodChange = (newPeriod: '5d' | '20d') => {
@@ -629,7 +657,7 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
       // v1 旧 3-pillar 已废弃，所有路径统一走 v2 endpoint
       setRunProgress('正在计算 v2 多因子（8 大类 + 中性化 + WQ alpha）...');
       const buildV2Url = (filterFlags: boolean) =>
-        `/api/stock/factor-analysis-v2?action=scores&limit=80&forwardPeriod=${period === '5d' ? 5 : 20}&filterFlags=${filterFlags ? 'true' : 'false'}&weightMode=${useICWeight ? 'ic' : 'default'}&icHistory=${useICHistory ? '1' : '0'}&longMomentum=${useLongMomentum ? '1' : '0'}&nocache=1`;
+        `/api/stock/factor-analysis-v2?action=scores&limit=80&forwardPeriod=${period === '5d' ? 5 : 20}&filterFlags=${filterFlags ? 'true' : 'false'}&weightMode=${useICWeight ? 'ic' : 'default'}&icHistory=${useICHistory ? '1' : '0'}&longMomentum=${useLongMomentum ? '1' : '0'}&poolSize=${poolSize}&nocache=1`;
 
       const apiUrl = buildV2Url(true);
       const res = await fetch(apiUrl);
@@ -680,6 +708,8 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
               code: r.code, name: r.name, price: r.price, changePercent: r.changePercent,
               compositeScore: r.composite,
               momentumScore: r.momentum, moneyFlowScore: r.moneyFlow, technicalScore: r.technical,
+              poolTags: r.poolTags || [],
+              industry: r.industry || '',
               // v2: 把 8 大类分数 + contributions + 原始因子值都存到 factorScores JSON，便于详情弹窗展示完整公式
               factorScores: JSON.stringify({
                 valuation: r.valuation,
@@ -725,6 +755,8 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
             code: r.code, name: r.name, price: r.price, changePercent: r.changePercent,
             compositeScore: r.composite,
             momentumScore: r.momentum, moneyFlowScore: r.moneyFlow, technicalScore: r.technical,
+            poolTags: r.poolTags || [],
+            industry: r.industry || '',
             factorScores: JSON.stringify({
               valuation: r.valuation, quality: r.quality, momentum: r.momentum,
               reversal: r.reversal, moneyFlow: r.moneyFlow, technical: r.technical,
@@ -785,8 +817,11 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
         });
 
       // 写入新数据（id 加 _v1/_v2 后缀，与因子研究页共存）
+      const userId = await getLocalUserId();
       const newRecords = compositeScores.map((s: any) => ({
-        id: `${s.code}_${period}_${scoreVersion}`,
+        id: `${userId}_${s.code}_${period}_${scoreVersion}_${poolSize}`,
+        userId,
+        analysisPoolSize: poolSize,
         period,
         scoreVersion,
         date: today,
@@ -799,6 +834,8 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
         moneyFlowScore: s.moneyFlowScore || 0,
         technicalScore: s.technicalScore || 0,
         factorScores: JSON.stringify(s.factorScores || {}),
+        poolTags: JSON.stringify(s.poolTags || []),
+        industry: s.industry || '',
         regime: json.regime || '-',
         updatedAt: now,
       }));
@@ -896,7 +933,7 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
       // lookback 范围 [5, 120]，topN 范围 [3, 30]，poolSize 范围 [20, 300]（与 route.ts 对齐）
       const poolSize = Math.min(Math.max(picks.length, 20), 300);
       const topN = Math.min(Math.max(picks.length, 3), 30);
-      const url = `/api/stock/backtest-v1-vs-v2?lookbackDays=${backtestLookback}&topN=${topN}&poolSize=${poolSize}&v2Short=true&_t=${Date.now()}`;
+      const url = `/api/stock/backtest?lookbackDays=${backtestLookback}&topN=${topN}&poolSize=${poolSize}&longShort=true&_t=${Date.now()}`;
       const res = await fetch(url, { signal: ctrl.signal });
       const json = await res.json();
       if (json.error) throw new Error(json.error);
@@ -1003,7 +1040,7 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
       {perfAttribution && perfAttribution.sampleSize >= 2 && (
         <PerfAttributionCard data={perfAttribution} />
       )}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-3">
+      <div className="mb-3">
         <div className="min-w-0">
           <h2 className="text-lg font-bold text-slate-100 flex items-center gap-2 flex-wrap">
             ② 今日推荐
@@ -1017,15 +1054,26 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
               </span>
             )}
           </h2>
-          <p className="text-xs text-slate-500 mt-0.5">
+          <p className="text-xs text-slate-500 mt-0.5 whitespace-nowrap">
             {lastAnalysisDate
-              ? `综合评分 Top 10 · ${period === '5d' ? '5日' : '20日'} 收益预测 · 数据日期 ${formatAnalysisDate(lastAnalysisDate)} · 与因子研究页同源`
+              ? `综合评分 Top 10 · ${period === '5d' ? '5日' : '20日'} 收益预测 · 池 ${poolSize} 只 · 数据日期 ${formatAnalysisDate(lastAnalysisDate)} · 与因子研究页同源`
               : '综合评分 Top 10 · 需先在因子研究页执行一次分析'}
           </p>
         </div>
         <div className="grid grid-cols-2 sm:flex sm:items-center gap-2 w-full sm:w-auto">
           {/* 5日/20日 切换：与因子研究页"个股排行"共用同一份 IndexedDB 缓存 */}
           <div className="flex bg-slate-800 rounded-lg p-0.5 border border-slate-700 col-span-2 sm:col-span-1 w-fit">
+            <button
+              onClick={() => handlePeriodChange('20d')}
+              className={`text-xs px-3 py-1 rounded transition-colors whitespace-nowrap ${
+                period === '20d'
+                  ? 'bg-amber-600 text-white font-medium'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+              title="中期收益预测（20个交易日）"
+            >
+              20日
+            </button>
             <button
               onClick={() => handlePeriodChange('5d')}
               className={`text-xs px-3 py-1 rounded transition-colors whitespace-nowrap ${
@@ -1037,16 +1085,41 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
             >
               5日
             </button>
+          </div>
+          {/* 候选池规模：240/500/1000 */}
+          <div className="flex bg-slate-800 rounded-lg p-0.5 border border-slate-700 w-fit">
             <button
-              onClick={() => handlePeriodChange('20d')}
-              className={`text-xs px-3 py-1 rounded transition-colors whitespace-nowrap ${
-                period === '20d'
-                  ? 'bg-amber-600 text-white font-medium'
+              onClick={() => setPoolSize(240)}
+              className={`text-xs px-1.5 py-1 rounded transition-colors whitespace-nowrap ${
+                poolSize === 240
+                  ? 'bg-indigo-600 text-white font-medium'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
-              title="中期收益预测（20个交易日）"
+              title="候选池 240 只（当前默认，快速稳定）"
             >
-              20日
+              240
+            </button>
+            <button
+              onClick={() => setPoolSize(500)}
+              className={`text-xs px-1.5 py-1 rounded transition-colors whitespace-nowrap ${
+                poolSize === 500
+                  ? 'bg-indigo-600 text-white font-medium'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+              title="候选池 500 只（更广覆盖，计算略慢）"
+            >
+              500
+            </button>
+            <button
+              onClick={() => setPoolSize(1000)}
+              className={`text-xs px-1.5 py-1 rounded transition-colors whitespace-nowrap ${
+                poolSize === 1000
+                  ? 'bg-indigo-600 text-white font-medium'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+              title="候选池 1000 只（最大覆盖，较慢需 1-2 分钟）"
+            >
+              1k
             </button>
           </div>
           {/* v2 评分系统标签（v1 已废弃） */}
@@ -1712,7 +1785,7 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
         </div>
       ) : loading ? (
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-8 text-center text-slate-500 text-sm">
-          正在读取{period === '5d' ? '5日' : '20日'}因子评分缓存…
+          数据加载中…
         </div>
       ) : picks.length === 0 ? (
         <div className="bg-slate-900 border border-slate-800 rounded-xl p-8 text-center text-slate-500 text-sm">
@@ -1729,6 +1802,7 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
           onToggleOne={toggleOne}
           onToggleAll={(codes) => setSelected(new Set(codes))}
           inWatchlist={inWatchlist}
+          currentPoolSize={poolSize}
           showScoreBar
           topPickThreshold={80}
           sparkline={sparklineMap}

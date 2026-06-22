@@ -1,4 +1,4 @@
-const CACHE_NAME = 'quant-v3-cache-v1';
+const CACHE_NAME = 'quant-v3-cache-v2';
 const PRECACHE_URLS = ['/quant', '/quant/downloads', '/quant/factor-analysis-v2'];
 
 // 安装时预缓存核心页面

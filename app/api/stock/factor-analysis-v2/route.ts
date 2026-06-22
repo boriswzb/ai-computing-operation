@@ -27,7 +27,6 @@ import {
   computeFactors,
   type FactorRawValues,
   scoreV2,
-  computeV1VsV2Compare,
   fetchMainNetInflowBatch,
   runRecommendationWalkForward,
   computeConcentration,
@@ -438,6 +437,59 @@ function parseIfzqKline(text: string, qqCode: string, preferKey: 'day' | 'week' 
 
 // -- 结果级缓存 ----------------------------------
 interface ResultCacheEntry { data: any; ts: number }
+// -- 交易时段判断 --------------------------------
+function isTradingTime(): boolean {
+  const now = new Date();
+  const utcMs = now.getTime() + now.getTimezoneOffset() * 60000;
+  const beijing = new Date(utcMs + 8 * 60 * 60 * 1000);
+  const hour = beijing.getHours();
+  const minute = beijing.getMinutes();
+  const day = beijing.getDay();
+  if (day === 0 || day === 6) return false;
+  return (
+    (hour === 9 && minute >= 30) ||
+    (hour >= 10 && hour < 11) ||
+    (hour === 11 && minute <= 30) ||
+    (hour >= 13 && hour < 15)
+  );
+}
+
+/** 计算到下一次开盘的毫秒数（用于非交易时段缓存） */
+function msUntilNextOpen(): number {
+  const now = new Date();
+  const utcMs = now.getTime() + now.getTimezoneOffset() * 60000;
+  const beijing = new Date(utcMs + 8 * 60 * 60 * 1000);
+  const h = beijing.getHours();
+  const m = beijing.getMinutes();
+  const day = beijing.getDay();
+
+  // 构建目标时间（下次开盘）
+  const next = new Date(beijing);
+  // 开盘时间：9:30
+  const setNextOpen = (d: Date) => { d.setHours(9, 30, 0, 0); return d; };
+
+  if (day >= 1 && day <= 5) {
+    if (h < 9 || (h === 9 && m < 30)) {
+      // 今日盘前 → 等今日 9:30
+      return setNextOpen(next).getTime() - beijing.getTime();
+    } else if (h >= 15) {
+      // 已收盘 → 等下一交易日 9:30
+      next.setDate(next.getDate() + (day === 5 ? 3 : 1));
+      return setNextOpen(next).getTime() - beijing.getTime();
+    } else if (h >= 11 && h < 13) {
+      // 午休 → 等今日 13:00
+      next.setHours(13, 0, 0, 0);
+      return next.getTime() - beijing.getTime();
+    }
+    // 交易中 → 返回 0（用 5 分钟 TTL）
+    return 0;
+  }
+
+  // 周末 → 下周一 9:30
+  next.setDate(next.getDate() + (day === 6 ? 2 : 1));
+  return setNextOpen(next).getTime() - beijing.getTime();
+}
+
 const RESULT_TTL = 5 * 60_000;
 const resultCache: Map<string, ResultCacheEntry> = new Map();
 const RESULT_CACHE_MAX = 32;
@@ -449,10 +501,13 @@ function getResultCacheKey(opts: any): string {
 function getCachedResult(key: string): any | null {
   const entry = resultCache.get(key);
   if (!entry) return null;
-  if (Date.now() - entry.ts > RESULT_TTL) {
+  // 非交易时段：缓存到下次开盘；交易时段：5 分钟
+  const ttl = isTradingTime() ? RESULT_TTL : Math.max(msUntilNextOpen(), RESULT_TTL);
+  if (Date.now() - entry.ts > ttl) {
     resultCache.delete(key);
     return null;
   }
+  // LRU 提升
   resultCache.delete(key);
   resultCache.set(key, entry);
   return entry.data;
@@ -470,12 +525,21 @@ function setCachedResult(key: string, data: any): void {
 let flowCache: { data: Map<string, any[]>; ts: number } | null = null;
 const FLOW_TTL = 5 * 60_000;
 
+function isFlowCacheValid(ts: number): boolean {
+  const ttl = isTradingTime() ? FLOW_TTL : Math.max(msUntilNextOpen(), FLOW_TTL);
+  return Date.now() - ts <= ttl;
+}
+
 // -- API 入口 -------------------------------------
 export async function GET(request: NextRequest) {
   const t0 = Date.now();
   const { searchParams } = new URL(request.url);
   const action = searchParams.get('action') || 'scores';
   const limit = parseInt(searchParams.get('limit') || '80');
+  const poolSize = parseInt(searchParams.get('poolSize') || '240');
+  // 有效池大小：240/500/1000，非法值兜底到 240
+  const effectivePoolSize = [240, 500, 1000].includes(poolSize) ? poolSize : 240;
+
   const forwardPeriod = (parseInt(searchParams.get('forwardPeriod') || '5') === 20 ? 20 : 5) as 5 | 20;
   const filterFlags = searchParams.get('filterFlags') !== 'false';
   const neutralize = searchParams.get('neutralize') !== 'manual';  // 手动 = false
@@ -485,7 +549,7 @@ export async function GET(request: NextRequest) {
   const longMomentum = searchParams.get('longMomentum') === '1';  // v2.1.1：长动量开关
 
   // 缓存命中（nocache=1 强制重跑；空结果（results=[]）永远不缓存，避免污染 5 分钟窗口）
-  const cacheKey = getResultCacheKey({ action, limit, forwardPeriod, filterFlags, weightMode, icHistory });
+  const cacheKey = getResultCacheKey({ action, limit, forwardPeriod, filterFlags, weightMode, icHistory, poolSize: effectivePoolSize });
   const cached = !noCache ? getCachedResult(cacheKey) : null;
   if (cached) {
     return NextResponse.json({ ...cached, _cache: 'hit', _ms: Date.now() - t0 });
@@ -518,16 +582,26 @@ export async function GET(request: NextRequest) {
     // 3. 批量拉 K 线（用 limit 控制规模，避免 dev server OOM）
     // 修复：原 500 只 × 200 根 = 100,000 根 KBar 在 V8 默认 4GB 堆下会 OOM
     // 限制为 limit*3 只（前端 limit=80 → 240 只），count 降为 100
-    const targetCodes = codes.slice(0, Math.min(limit * 3, 300));
-    const klines = await getKlinesBatch(targetCodes, 100);
+    const targetCodes = codes.slice(0, effectivePoolSize);
+    // K线根数按池规模缩放：240池=100根，500池=60根，1000池=40根（避免OOM）
+    const klineCount = effectivePoolSize <= 300 ? 100 : effectivePoolSize <= 500 ? 60 : 40;
+    const klines = await getKlinesBatch(targetCodes, klineCount);
 
     // 4. 拉真实主力净流入（批量）
     let flowData: Map<string, any[]> = new Map();
-    if (flowCache && Date.now() - flowCache.ts < FLOW_TTL) {
+    if (flowCache && isFlowCacheValid(flowCache.ts)) {
       flowData = flowCache.data;
     } else {
-      flowData = await fetchMainNetInflowBatch(targetCodes, 30);
-      flowCache = { data: flowData, ts: Date.now() };
+      try {
+        // 资金流 API 总超时 30 秒，超时则降级
+        flowData = await Promise.race([
+          fetchMainNetInflowBatch(targetCodes, 30),
+          new Promise<Map<string, any[]>>(resolve => setTimeout(() => resolve(new Map()), 30_000)),
+        ]);
+        if (flowData.size > 0) flowCache = { data: flowData, ts: Date.now() };
+      } catch {
+        // 资金流 API 不可用时静默降级，不阻塞主流程
+      }
     }
 
     // 5. 计算 11 类因子（并发）
@@ -613,20 +687,6 @@ export async function GET(request: NextRequest) {
       longMomentum,  // v2.1.1：长动量开关
     };
 
-    if (action === 'compare') {
-      const compare = computeV1VsV2Compare(candidates, options);
-      const response = {
-        success: true,
-        version: 'v2',
-        action: 'compare',
-        count: candidates.length,
-        compare,
-        timestamp: Date.now(),
-      };
-      setCachedResult(cacheKey, response);
-      return NextResponse.json({ ...response, _cache: 'miss', _ms: Date.now() - t0 });
-    }
-
     // 7.25 Walk-Forward 推荐验证（v2.1.1 新增 — 2026-06-15）
     //   目的：用过去 lookbackDays 历史窗口，验证"按当前权重生成的 Top N 是否能跑赢基准"
     //   业界意义：今日推荐 = 即时评分，缺乏样本外验证 → 无法判断权重是否真的有效
@@ -674,17 +734,28 @@ export async function GET(request: NextRequest) {
     });
     const topResults = v2Out.results.slice(0, limit);
 
+    // 为每个结果添加池标签（基于在全量评分中的排名）
+    // 池标签表示该股票在 240/500/1000 只池中各排多少名
+    // 例：rank=50 → tags=['240','500','1000']；rank=300 → tags=['500','1000']
+    const POOL_TAG_OPTIONS = [240, 500, 1000];
+    const resultsWithTags = v2Out.results.slice(0, Math.max(...POOL_TAG_OPTIONS)).map((r, i) => ({
+      ...r,
+      poolTags: POOL_TAG_OPTIONS.filter(p => i < p).map(String),
+    }));
+    const topTagged = resultsWithTags.slice(0, limit);
+
     // 7.6 行业集中度评估（v2.1.1 新增 — 2026-06-15）
     //   目的：Top N 推荐作为组合的分散度（HHI + 行业偏离）
     //   业界意义：避免"10 只票全是银行/白酒"的集中风险
-    const concentration = computeConcentration(topResults, v2Out.results);
+    const concentration = computeConcentration(topTagged, v2Out.results);
 
     const response = {
       success: true,
       version: 'v2',
       action,
       count: candidates.length,
-      results: topResults,
+      poolSize: effectivePoolSize,
+      results: topTagged,
       diagnostics: { ...v2Out.diagnostics, icStats },
       concentration,  // v2.1.1：行业集中度评估
       timestamp: Date.now(),

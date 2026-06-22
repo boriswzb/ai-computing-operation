@@ -79,6 +79,7 @@ export interface Signal {
   code: string;
   timestamp: number;
   direction: Direction | 'neutral'; // 多/空/空仓
+  name?: string;     // 股票名称
   strength: number;  // 信号强度 0-1
   reason: string;    // 信号原因
   /** 组合策略的子信号详情（仅组合策略时填充） */
