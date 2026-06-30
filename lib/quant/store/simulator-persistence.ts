@@ -1,15 +1,15 @@
 /**
  * LiveSimulator ↔ 持久化 桥接
  *
- * 双环境持久化策略：
- *   - 浏览器侧（Dexie / IndexedDB）：主要持久化层，由 simulator-panel 触发
- *   - 服务器侧（JSON 文件）：备份层 / 跨设备访问 / Node 重启后恢复
- *     路径：/OpenMAIC/data/simulator-state/<userId>.json
+ * 服务端持久化策略：
+ *   SQLite (data/quant.db) — 通过 UserDataStore.simulator 读写
+ *   accounts, positions, orders, trade_records 表
  *
  * 工作流：
- *   - 浏览器：写入 IndexedDB（实时）；同时调一次 syncToServer() 把状态同步到服务器 JSON
- *   - 服务器：内存 liveSimulator 状态变化时也调一次 syncToServer() 写盘
- *   - 重启/切换用户：先尝试服务器 JSON（即使浏览器 IndexedDB 是空的也能恢复）
+ *   - syncCurrentToDisk() → simulatorStateStore.save() → upsertAccount/upsertPosition
+ *   - restore() → simulatorStateStore.load() → getFullState() → SQLite 直查
+ *
+ * 浏览器端（IndexedDB/Dexie）另有独立持久化层，前端 panel 触发
  */
 import { liveSimulator } from '../simulator/live-simulator';
 import { useAccountStore } from './account-store';
@@ -44,7 +44,7 @@ function snapshotSimulator(userId: string): SimulatorState {
       orders.push({
         id: o.id, code: o.code, direction: o.direction, type: o.type,
         price: o.price, volume: o.volume, filledVolume: o.filledVolume,
-        status: o.status, timestamp: o.timestamp,
+        status: o.status, timestamp: o.timestamp, source: o.source,
       });
     }
   }
@@ -77,6 +77,7 @@ function snapshotSimulator(userId: string): SimulatorState {
       frozen: account.frozen,
       totalAssets: account.totalAssets,
       totalPnL: account.totalPnL,
+      initialCash: account.initialCash || 1000000,
     },
     positions: positions.map((p: any) => ({
       code: p.code,
@@ -97,6 +98,7 @@ function snapshotSimulator(userId: string): SimulatorState {
       strategyType: (liveSimulator as any).currentStrategyType,
       ensembleType: (liveSimulator as any).currentEnsembleType,
       autoPilot: liveSimulator.isAutoPilotActive?.() || false,
+      watchlist: [],
     },
   };
 }
@@ -105,54 +107,60 @@ function snapshotSimulator(userId: string): SimulatorState {
  * 把 SimulatorState 恢复到 liveSimulator
  */
 function applyState(state: SimulatorState): void {
-  // 账户资金
+  // P2-14 修复：引擎运行时（有 update 循环）不覆盖运行时状态，避免清掉刚创建的风控订单
+  const engineActive = liveSimulator.isActive() && (liveSimulator as any).updateInterval;
+
+  // 账户资金（始终从持久化恢复资金）
   (liveSimulator as any).account = {
     cash: state.account.cash,
     frozen: state.account.frozen,
     totalAssets: state.account.totalAssets,
     totalPnL: state.account.totalPnL,
+    initialCash: state.account.initialCash,
     positions: [],
   };
 
-  // 持仓
-  const positionManager = (liveSimulator as any).positionManager;
-  if (positionManager?.restorePosition) {
+  if (!engineActive) {
+    // 引擎未运行时：完整恢复持仓
+    const positionManager = (liveSimulator as any).positionManager;
+    if (positionManager?.restorePosition) {
+      for (const p of state.positions) {
+        positionManager.restorePosition({
+          code: p.code, volume: p.volume, avgCost: p.avgCost,
+          currentPrice: p.currentPrice, marketValue: p.marketValue,
+          unrealizedPnL: p.unrealizedPnL, realizedPnL: p.realizedPnL,
+        });
+      }
+    }
+
+    // T+1 记录
+    const restoredBuyDates = new Map<string, string>();
     for (const p of state.positions) {
-      positionManager.restorePosition({
-        code: p.code, volume: p.volume, avgCost: p.avgCost,
-        currentPrice: p.currentPrice, marketValue: p.marketValue,
-        unrealizedPnL: p.unrealizedPnL, realizedPnL: p.realizedPnL,
-      });
+      if (p.buyDate) restoredBuyDates.set(p.code, p.buyDate);
     }
-  }
+    positionManager?.restoreBuyDates?.(restoredBuyDates);
 
-  // T+1 记录
-  const restoredBuyDates = new Map<string, string>();
-  for (const p of state.positions) {
-    if (p.buyDate) restoredBuyDates.set(p.code, p.buyDate);
-  }
-  positionManager?.restoreBuyDates?.(restoredBuyDates);
-
-  // 订单
-  const ordersMap = (liveSimulator as any).orders as Map<string, any> | undefined;
-  if (ordersMap) {
-    ordersMap.clear();
-    for (const o of state.orders) {
-      ordersMap.set(o.id, { ...o });
+    // 订单（引擎未运行时才清，运行时订单由 update 循环管理）
+    const ordersMap = (liveSimulator as any).orders as Map<string, any> | undefined;
+    if (ordersMap) {
+      ordersMap.clear();
+      for (const o of state.orders) {
+        ordersMap.set(o.id, { ...o, source: (o as any).source });
+      }
     }
-  }
 
-  // 成交历史
-  const tradesMap = (liveSimulator as any).tradeHistory as Map<string, any> | undefined;
-  if (tradesMap) {
-    tradesMap.clear();
-    for (const t of state.trades) {
-      tradesMap.set(t.id, { ...t });
+    // 成交历史
+    const tradesMap = (liveSimulator as any).tradeHistory as Map<string, any> | undefined;
+    if (tradesMap) {
+      tradesMap.clear();
+      for (const t of state.trades) {
+        tradesMap.set(t.id, { ...t });
+      }
     }
-  }
 
-  // buyRecords
-  (liveSimulator as any).buyRecords = state.buyRecords.map(b => ({ ...b }));
+    // buyRecords
+    (liveSimulator as any).buyRecords = state.buyRecords.map(b => ({ ...b }));
+  }
 
   // 触发账户重算
   liveSimulator.updateAccount?.();
@@ -273,6 +281,7 @@ class SimulatorPersistence {
     liveSimulator['account'] = {
       cash: account.currentCash, frozen: account.frozen,
       totalAssets: account.totalAssets, totalPnL: account.totalPnL,
+      initialCash: account.initialCash,
       positions: [],
     };
 
@@ -484,7 +493,7 @@ class SimulatorPersistence {
       if (userId) {
         const state = await simulatorStateStore.load(userId) || snapshotSimulator(userId);
         state.userId = userId;
-        state.account = { cash, frozen, totalAssets, totalPnL };
+        state.account = { cash, frozen, totalAssets, totalPnL, initialCash: state.account?.initialCash || 1000000 };
         await simulatorStateStore.save(state);
       }
       return;

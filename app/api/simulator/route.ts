@@ -28,17 +28,22 @@ import type { Direction } from '@/lib/quant/types';
 
 // ==================== GET: 查询状态 ====================
 
-export async function GET() {
+export async function GET(request: NextRequest) {
   try {
     // 按当前用户身份恢复对应的账户
     const { userId, invited } = await getServerUserId();
 
     const restoreResult = await simulatorPersistence.restore(userId);
+    // P0: 注入 userId 到引擎，用于自动交易后持久化
+    liveSimulator.setPersistUserId(userId);
 
     // 刷新后：如果有 runtime 绑定（自动驾驶曾开启），重建策略实例并重启引擎
-    if (restoreResult.tradingCodes.length > 0 && restoreResult.autoPilot) {
+    // P2-14 修复：补齐持仓代码到 tradingCodes，确保 update() 循环处理所有持仓股票
+    const posCodes = liveSimulator.getAccount().positions.map(p => p.code);
+    const allCodes = [...new Set([...restoreResult.tradingCodes, ...posCodes])];
+    if (allCodes.length > 0 && restoreResult.autoPilot) {
       await liveSimulator.ensureRunning({
-        codes: restoreResult.tradingCodes,
+        codes: allCodes,
         strategyType: restoreResult.strategyType,
         ensembleType: restoreResult.ensembleType,
         autoPilot: restoreResult.autoPilot,
@@ -102,8 +107,8 @@ export async function POST(req: NextRequest) {
     };
 
     // 辅助：解析当前 userId
-    const resolveUserId = async (): Promise<string> => {
-      const { userId } = await getServerUserId();
+    const resolveUserId = async (explicit?: string): Promise<string> => {
+      const { userId } = await getServerUserId(explicit);
       return userId;
     };
 
@@ -130,7 +135,18 @@ export async function POST(req: NextRequest) {
 
         // 获取用户身份并创建/查找账户
         const userId = await resolveUserId();
-        const cash = initialCash || 1000000;
+
+        // 已有账户的现金不应重置：先查当前现金
+        let cash = initialCash || 1000000;
+        const { UserDataStore } = await import('@/lib/quant/store/user-data-store');
+        const existingAccount = await UserDataStore.simulator.getActiveAccount(userId);
+        if (existingAccount) {
+          const hasPositions = existingAccount.total_assets !== existingAccount.initial_cash;
+          if (hasPositions) {
+            cash = existingAccount.current_cash;
+            console.log(`[simulator start] 账户已有持仓，保留现金 ¥${cash}`);
+          }
+        }
 
         // 查找或创建账户（浏览器侧写入 IndexedDB，Node.js 静默跳过）
         const accountId = await simulatorPersistence.findOrCreateAccount(userId, cash);
@@ -140,6 +156,7 @@ export async function POST(req: NextRequest) {
 
         liveSimulator.reset(cash);
         liveSimulator.setAccountId(accountId);
+        liveSimulator.setPersistUserId(userId);
 
         for (const code of codes) {
           const strategy = createSingleStrategy(strategyType, factorScores);
@@ -187,6 +204,7 @@ export async function POST(req: NextRequest) {
 
         liveSimulator.reset(cash);
         liveSimulator.setAccountId(accountId);
+        liveSimulator.setPersistUserId(userId);
 
         for (const code of codes) {
           const ensemble = createPresetEnsemble(ensembleType);
@@ -212,10 +230,6 @@ export async function POST(req: NextRequest) {
       // ── 自动驾驶开关 ──
       case 'autopilot': {
         const { enabled } = params as { enabled: boolean };
-
-        if (!liveSimulator.isActive()) {
-          return NextResponse.json({ success: false, error: '请先启动模拟交易' }, { status: 400 });
-        }
 
         liveSimulator.setAutoPilot(enabled);
         // 同步到磁盘
@@ -333,7 +347,7 @@ export async function POST(req: NextRequest) {
           return NextResponse.json({ success: false, error: '参数不完整' }, { status: 400 });
         }
 
-        const order = await liveSimulator.submitOrder(code, direction, type, volume, limitPrice);
+        const order = await liveSimulator.submitOrder(code, direction, type, volume, limitPrice, 'manual');
         if (order.status === 'filled') {
           const accountId = liveSimulator.getAccountId();
           if (accountId) {
@@ -354,9 +368,9 @@ export async function POST(req: NextRequest) {
             await simulatorPersistence.updateAccountCash(accountId, acc.cash, acc.frozen, acc.totalAssets, acc.totalPnL);
           }
         }
-        // 任何下单都同步一次
+        // 任何下单都同步一次（同步等待，避免重启丢失数据）
         const orderUserId = await resolveUserId();
-        syncAfter(orderUserId);
+        await simulatorPersistence.syncCurrentToDisk(orderUserId);
         // ── 手动平仓后移出策略池（P1：避免下一 tick 自动驾驶立刻重新建仓）──
         //   语义：用户主动清仓 = 表达"我不想再被自动交易这只票"
         //   触发条件（全部满足）：
@@ -373,7 +387,7 @@ export async function POST(req: NextRequest) {
           const inPool = liveSimulator.getTradingCodes().includes(code);
           if ((!pos || pos.volume === 0) && inPool) {
             liveSimulator.removeStrategy(code);
-            syncAfter(orderUserId); // 移除策略后再同步一次盘
+            await simulatorPersistence.syncCurrentToDisk(orderUserId); // 移除策略后再同步一次盘
             console.log(`[simulator API] 手动清仓 ${code}，已从策略池移除（自动驾驶不再建仓）`);
           }
         }
@@ -427,6 +441,34 @@ export async function POST(req: NextRequest) {
             settings: { stopLossPct, takeProfitPct, maxPositionPct, maxTotalPositions, enabled },
             changes: result.changes,
           }
+        });
+      }
+
+      // ── 设置/清除个股条件单（止损/止盈价）──
+      case 'setStopOrder': {
+        const { code, stopLossPrice, takeProfitPrice } = params as {
+          code: string;
+          stopLossPrice?: number;
+          takeProfitPrice?: number;
+        };
+
+        if (!code) {
+          return NextResponse.json({ success: false, error: '缺少股票代码' }, { status: 400 });
+        }
+        if (stopLossPrice !== undefined && stopLossPrice <= 0) {
+          return NextResponse.json({ success: false, error: '止损价必须 > 0' }, { status: 400 });
+        }
+        if (takeProfitPrice !== undefined && takeProfitPrice <= 0) {
+          return NextResponse.json({ success: false, error: '止盈价必须 > 0' }, { status: 400 });
+        }
+
+        liveSimulator.setConditionalOrder(code, stopLossPrice, takeProfitPrice);
+
+        const orders = liveSimulator.getConditionalOrders();
+        return NextResponse.json({
+          success: true,
+          message: `${code} 条件单已${stopLossPrice || takeProfitPrice ? '设置' : '清除'}`,
+          data: { code, stopLossPrice, takeProfitPrice, allOrders: orders }
         });
       }
 

@@ -1,53 +1,37 @@
 /**
  * Pipeline 状态管理 — 串联多因子组合 ↔ 回测面板 ↔ 模拟交易
- *
- * 【Pipeline 数据流】：
- *
- *   多因子组合回测（FactorPortfolioEngine）
- *         ↓ 运行完成
- *   记录每期调仓的持仓股（date + holdings）
- *         ↓ 保存到 pipelineStore
- *   回测面板读取 → 选择某期持仓股 → 对每只股跑单股票策略回测
- *         ↓
- *   模拟交易读取 → 使用 pipeline 持仓作为预选池
- *
- * 【核心概念】：
- *   - PipelineResult：一次完整的多因子组合回测结果（包含所有调仓记录）
- *   - RebalanceEntry：单次调仓，包含调仓日期和当次持仓明细
- *   - PortfolioHolding：单只持仓（code, weight, score）
+ * 每次写入同时同步到服务端 SQLite
  */
 
 import { create } from 'zustand';
+import { nanoid } from 'nanoid';
+import { syncPipelineResult, loadPipelinesFromServer } from '@/lib/quant/sync/user-data-sync';
 
-// -----------------------------------------
-// 类型定义
-// -----------------------------------------
+// ==================== 类型 ====================
 
 export interface PortfolioHolding {
   code: string;
-  weight: number;       // 目标权重（0-1）
-  score?: number;       // 因子综合评分
+  weight: number;
+  score?: number;
 }
 
 export interface RebalanceEntry {
-  date: string;                        // 调仓日期
-  holdings: PortfolioHolding[];          // 当次持仓列表
-  equity: number;                       // 当次组合权益
-  benchmarkReturn?: number;             // 当次基准收益
-  portfolioReturn?: number;             // 当次组合收益
+  date: string;
+  holdings: PortfolioHolding[];
+  equity: number;
+  benchmarkReturn?: number;
+  portfolioReturn?: number;
 }
 
 export interface PipelineResult {
   id: string;
-  name: string;                         // 用户自定义名称，如"低估值+动量组合"
-  createdAt: number;                    // 创建时间戳
-  // 组合配置
+  name: string;
+  createdAt: number;
   startDate: string;
   endDate: string;
   rebalanceMode: string;
   topN: number;
   weightMethod: string;
-  // 回测绩效（摘要）
   totalReturn: number;
   annualReturn: number;
   sharpeRatio: number;
@@ -55,46 +39,94 @@ export interface PipelineResult {
   alpha: number;
   beta: number;
   winRate: number;
-  // 调仓日志（核心：每期持仓明细）
   rebalanceLog: RebalanceEntry[];
-  // 权益曲线（每日）
   equityCurve: { date: string; equity: number; benchmark?: number }[];
 }
 
 interface PipelineState {
-  // 所有 pipeline 结果（按创建时间倒序）
   results: PipelineResult[];
-
-  // 当前选中的 pipeline result id
   activeResultId: string | null;
-
-  // 当前选中的调仓期索引（用于回测面板）
   activeRebalanceIdx: number | null;
+  currentUserId: string | null;
 
-  // 动作
+  loadFromServer: (userId: string) => Promise<void>;
   addResult: (result: PipelineResult) => void;
   removeResult: (id: string) => void;
   setActive: (id: string | null, rebalanceIdx?: number | null) => void;
   clearAll: () => void;
 
-  // 快捷访问
   getActiveResult: () => PipelineResult | null;
   getActiveRebalance: () => RebalanceEntry | null;
 }
 
-// -----------------------------------------
-// Store
-// -----------------------------------------
+// ==================== 服务端同步辅助 ====================
+
+function _syncToServer(userId: string, result: PipelineResult) {
+  if (!userId) return;
+  syncPipelineResult(userId, {
+    id: result.id,
+    user_id: userId,
+    name: result.name,
+    start_date: result.startDate,
+    end_date: result.endDate,
+    rebalance_mode: result.rebalanceMode,
+    top_n: result.topN,
+    weight_method: result.weightMethod,
+    total_return: result.totalReturn,
+    annual_return: result.annualReturn,
+    sharpe_ratio: result.sharpeRatio,
+    max_drawdown: result.maxDrawdown,
+    alpha: result.alpha,
+    beta: result.beta,
+    win_rate: result.winRate,
+    rebalance_log: JSON.stringify(result.rebalanceLog),
+    equity_curve: JSON.stringify(result.equityCurve),
+    created_at: Math.floor(result.createdAt / 1000),
+  });
+}
+
+// ==================== Store ====================
 
 export const usePipelineStore = create<PipelineState>((set, get) => ({
   results: [],
   activeResultId: null,
   activeRebalanceIdx: null,
+  currentUserId: null,
+
+  loadFromServer: async (userId) => {
+    set({ currentUserId: userId });
+    try {
+      const serverResults = await loadPipelinesFromServer(userId);
+      if (serverResults.length > 0) {
+        const results: PipelineResult[] = serverResults.map((r: Record<string, any>) => ({
+          id: r.id,
+          name: r.name,
+          createdAt: (r.created_at || 0) * 1000,
+          startDate: r.start_date,
+          endDate: r.end_date,
+          rebalanceMode: r.rebalance_mode,
+          topN: r.top_n,
+          weightMethod: r.weight_method,
+          totalReturn: r.total_return,
+          annualReturn: r.annual_return,
+          sharpeRatio: r.sharpe_ratio,
+          maxDrawdown: r.max_drawdown,
+          alpha: r.alpha,
+          beta: r.beta,
+          winRate: r.win_rate,
+          rebalanceLog: typeof r.rebalance_log === 'string' ? JSON.parse(r.rebalance_log) : (r.rebalance_log || []),
+          equityCurve: typeof r.equity_curve === 'string' ? JSON.parse(r.equity_curve) : (r.equity_curve || []),
+        }));
+        set({ results });
+      }
+    } catch { /* server unavailable, use empty */ }
+  },
 
   addResult: (result) => {
     set((s) => ({
-      results: [result, ...s.results].slice(0, 20), // 最多保留20条
+      results: [result, ...s.results].slice(0, 20),
     }));
+    _syncToServer(get().currentUserId || '', result);
   },
 
   removeResult: (id) => {

@@ -257,6 +257,8 @@ export class RiskEngine {
   ): { allowed: boolean; reason?: string } {
     switch (rule.type) {
       case 'position_limit': {
+        // 仓位限制只在买入时检查，卖出不限制
+        if (order.direction !== 'long') break;
         const currentPosition = this.account.positions.find(p => p.code === order.code);
         // threshold 单位为"手"（1手=100股），比较时需换算
         const maxShares = rule.threshold * 100;
@@ -268,6 +270,8 @@ export class RiskEngine {
       }
 
       case 'single_order_limit': {
+        // 单笔限制只在买入时检查，卖出不限制（清仓时单笔可能很大）
+        if (order.direction !== 'long') break;
         const orderValue = order.price * order.volume;
         if (orderValue > rule.threshold) {
           return { allowed: false, reason: `超过单笔订单限制: ${orderValue} > ${rule.threshold}` };
@@ -386,6 +390,8 @@ export class PositionManager {
       this.buyDates.delete(code); // Bug2 fix: 清仓时同步清除买入日期
     } else {
       position.marketValue = position.volume * price;
+      position.currentPrice = price;
+      position.unrealizedPnL = (price - position.avgCost) * position.volume;
     }
 
     return pnl;

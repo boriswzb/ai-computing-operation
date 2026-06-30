@@ -1,10 +1,12 @@
 /**
  * 自选股管理 Store
  * 多分组自选股，状态存储于 Dexie (IndexedDB)
+ * 每次写入同时同步到服务端 SQLite
  */
 
 import { create } from 'zustand';
 import { nanoid } from 'nanoid';
+import { syncWatchlists, loadWatchlistsFromServer } from '@/lib/quant/sync/user-data-sync';
 import { db } from '../db/database';
 import type { DbWatchlist } from '../db/schema';
 
@@ -13,7 +15,7 @@ import type { DbWatchlist } from '../db/schema';
 export interface WatchlistItem {
   id: string;
   name: string;
-  codes: string[];            // 股票代码列表
+  codes: string[];
   color?: string;
   sortOrder: number;
   createdAt: number;
@@ -21,19 +23,13 @@ export interface WatchlistItem {
 }
 
 interface WatchlistStore {
-  // 状态
   watchlists: WatchlistItem[];
   activeWatchlistId: string | null;
   isLoaded: boolean;
   currentUserId: string | null;
 
-  // 加载（按 userId 隔离）
   loadFromDb: (userId: string) => Promise<void>;
-
-  // 设置当前用户
   setCurrentUser: (userId: string) => void;
-
-  // 清空状态（登出时调用）
   clearState: () => void;
 
   // CRUD
@@ -49,13 +45,12 @@ interface WatchlistStore {
   removeStock: (watchlistId: string, code: string) => Promise<void>;
   clearWatchlist: (watchlistId: string) => Promise<void>;
 
-  // 快捷自选（默认分组）
+  // 快捷自选
   getDefaultWatchlist: () => WatchlistItem | null;
   addToDefault: (code: string) => Promise<void>;
   removeFromDefault: (code: string) => Promise<void>;
   isInDefault: (code: string) => boolean;
 
-  // 激活
   setActive: (id: string | null) => void;
 }
 
@@ -71,6 +66,20 @@ function nextColor(existing: string[]): string {
     if (!existing.includes(c)) return c;
   }
   return DEFAULT_COLORS[existing.length % DEFAULT_COLORS.length];
+}
+
+// ==================== 服务端同步辅助 ====================
+
+function _syncToServer(userId: string, items: WatchlistItem[]) {
+  if (!userId) return;
+  const payload = items.map(w => ({
+    id: w.id, user_id: userId,
+    name: w.name, codes: JSON.stringify(w.codes),
+    color: w.color || null, sort_order: w.sortOrder,
+    created_at: Math.floor(w.createdAt / 1000),
+    updated_at: Math.floor(w.updatedAt / 1000),
+  }));
+  syncWatchlists(userId, payload);
 }
 
 // ==================== 实现 ====================
@@ -106,30 +115,18 @@ export const useWatchlistStore = create<WatchlistStore>((set, get) => ({
       updatedAt: row.updatedAt,
     }));
 
-    // 确保有默认分组（loadFromDb 在每次页面刷新时都会被调用，
-    // 如果用户已存在但无 watchlist，需要重新创建默认分组）
     if (watchlists.length === 0) {
       const id = nanoid();
       const now = Date.now();
       const defaultList: DbWatchlist = {
-        id,
-        userId, // 使用实际的 userId（可能是 guest UUID 或 username）
-        name: '我的自选',
-        codes: [],
-        color: 'blue',
-        sortOrder: 0,
-        createdAt: now,
-        updatedAt: now,
+        id, userId,
+        name: '我的自选', codes: [], color: 'blue', sortOrder: 0,
+        createdAt: now, updatedAt: now,
       };
       await db.watchlists!.add(defaultList);
       watchlists.push({
-        id: defaultList.id,
-        name: defaultList.name,
-        codes: [],
-        color: 'blue',
-        sortOrder: 0,
-        createdAt: now,
-        updatedAt: now,
+        id, name: '我的自选', codes: [], color: 'blue', sortOrder: 0,
+        createdAt: now, updatedAt: now,
       });
     }
 
@@ -138,6 +135,9 @@ export const useWatchlistStore = create<WatchlistStore>((set, get) => ({
       activeWatchlistId: watchlists[0]?.id ?? null,
       isLoaded: true,
     });
+
+    // 加载完成后同步到服务端
+    _syncToServer(userId, get().watchlists);
   },
 
   // -- CRUD ----------------------------------
@@ -151,30 +151,18 @@ export const useWatchlistStore = create<WatchlistStore>((set, get) => ({
     const now = Date.now();
 
     const row: DbWatchlist = {
-      id: nanoid(),
-      userId,
-      name,
-      codes: [],
-      color: resolvedColor,
-      sortOrder: maxOrder + 1,
-      createdAt: now,
-      updatedAt: now,
+      id: nanoid(), userId, name, codes: [],
+      color: resolvedColor, sortOrder: maxOrder + 1,
+      createdAt: now, updatedAt: now,
     };
     await db.watchlists!.add(row);
-
-    const item: WatchlistItem = {
-      id: row.id,
-      name: row.name,
-      codes: [],
-      color: resolvedColor,
-      sortOrder: row.sortOrder,
-      createdAt: now,
-      updatedAt: now,
-    };
-
     set(state => ({
-      watchlists: [...state.watchlists, item],
+      watchlists: [...state.watchlists, {
+        id: row.id, name, codes: [], color: resolvedColor,
+        sortOrder: row.sortOrder, createdAt: now, updatedAt: now,
+      }],
     }));
+    _syncToServer(get().currentUserId || '', get().watchlists);
     return row.id;
   },
 
@@ -186,10 +174,11 @@ export const useWatchlistStore = create<WatchlistStore>((set, get) => ({
         w.id === id ? { ...w, name, updatedAt: now } : w
       ),
     }));
+    _syncToServer(get().currentUserId || '', get().watchlists);
   },
 
   deleteWatchlist: async (id) => {
-    if (get().watchlists.length <= 1) return; // 至少保留一个
+    if (get().watchlists.length <= 1) return;
     await db.watchlists!.delete(id);
     const remaining = get().watchlists.filter(w => w.id !== id);
     set(state => ({
@@ -197,6 +186,7 @@ export const useWatchlistStore = create<WatchlistStore>((set, get) => ({
       activeWatchlistId:
         state.activeWatchlistId === id ? (remaining[0]?.id ?? null) : state.activeWatchlistId,
     }));
+    _syncToServer(get().currentUserId || '', get().watchlists);
   },
 
   setWatchlistColor: async (id, color) => {
@@ -207,6 +197,7 @@ export const useWatchlistStore = create<WatchlistStore>((set, get) => ({
         w.id === id ? { ...w, color, updatedAt: now } : w
       ),
     }));
+    _syncToServer(get().currentUserId || '', get().watchlists);
   },
 
   reorderWatchlists: async (orderedIds) => {
@@ -226,6 +217,7 @@ export const useWatchlistStore = create<WatchlistStore>((set, get) => ({
         .filter(Boolean) as WatchlistItem[];
       return { watchlists: reordered };
     });
+    _syncToServer(get().currentUserId || '', get().watchlists);
   },
 
   // -- 股票操作 ----------------------------------
@@ -241,6 +233,7 @@ export const useWatchlistStore = create<WatchlistStore>((set, get) => ({
         wl.id === watchlistId ? { ...wl, codes, updatedAt: now } : wl
       ),
     }));
+    _syncToServer(get().currentUserId || '', get().watchlists);
   },
 
   addStocks: async (watchlistId, codes) => {
@@ -254,6 +247,7 @@ export const useWatchlistStore = create<WatchlistStore>((set, get) => ({
         wl.id === watchlistId ? { ...wl, codes: newCodes, updatedAt: now } : wl
       ),
     }));
+    _syncToServer(get().currentUserId || '', get().watchlists);
   },
 
   removeStock: async (watchlistId, code) => {
@@ -267,6 +261,7 @@ export const useWatchlistStore = create<WatchlistStore>((set, get) => ({
         wl.id === watchlistId ? { ...wl, codes, updatedAt: now } : wl
       ),
     }));
+    _syncToServer(get().currentUserId || '', get().watchlists);
   },
 
   clearWatchlist: async (watchlistId) => {
@@ -277,62 +272,47 @@ export const useWatchlistStore = create<WatchlistStore>((set, get) => ({
         wl.id === watchlistId ? { ...wl, codes: [], updatedAt: now } : wl
       ),
     }));
+    _syncToServer(get().currentUserId || '', get().watchlists);
   },
 
-  // -- 快捷自选（默认分组）----------------------------
+  // -- 快捷自选 ----------------------------------
 
   getDefaultWatchlist: () => {
     return get().watchlists[0] ?? null;
   },
 
   addToDefault: async (code) => {
-    // 确保有默认分组（即使未登录也可用本地自选）
     let defaultList = get().getDefaultWatchlist();
     if (!defaultList) {
       const id = nanoid();
       const now = Date.now();
       const row: DbWatchlist = {
-        id,
-        userId: get().currentUserId ?? 'anonymous',
-        name: '我的自选',
-        codes: [],
-        color: 'blue',
-        sortOrder: 0,
-        createdAt: now,
-        updatedAt: now,
+        id, userId: get().currentUserId ?? 'anonymous',
+        name: '我的自选', codes: [], color: 'blue', sortOrder: 0,
+        createdAt: now, updatedAt: now,
       };
       await db.watchlists!.add(row);
-      const item: WatchlistItem = {
-        id: row.id,
-        name: row.name,
-        codes: [],
-        color: 'blue',
-        sortOrder: 0,
-        createdAt: now,
-        updatedAt: now,
+      defaultList = {
+        id, name: '我的自选', codes: [], color: 'blue', sortOrder: 0,
+        createdAt: now, updatedAt: now,
       };
       set(state => ({
-        watchlists: [...state.watchlists, item],
-        activeWatchlistId: item.id,
+        watchlists: [...state.watchlists, defaultList!],
+        activeWatchlistId: id,
       }));
-      defaultList = item;
     }
     await get().addStock(defaultList.id, code);
   },
 
   removeFromDefault: async (code) => {
     const defaultList = get().getDefaultWatchlist();
-    if (defaultList) {
-      await get().removeStock(defaultList.id, code);
-    }
+    if (defaultList) await get().removeStock(defaultList.id, code);
   },
 
   isInDefault: (code) => {
     const defaultList = get().getDefaultWatchlist();
     return defaultList ? defaultList.codes.includes(code) : false;
   },
-
-  // -- 激活 ----------------------------------
 
   setActive: (id) => {
     set({ activeWatchlistId: id });

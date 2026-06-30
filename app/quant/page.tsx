@@ -35,6 +35,8 @@ import { TodayRecommendations } from '@/components/quant/today-recommendations';
 import { SimulatorSnapshot } from '@/components/quant/simulator-snapshot';
 import { AutoPilotProvider, useAutoPilot, SimOrder } from '@/components/quant/auto-pilot-provider';
 import { SignalReminder } from '@/components/quant/signal-reminder';
+import { optimizePortfolio, type BarraConfig } from '@/lib/quant/factor/v2/barra-optimizer';
+import { monteCarloTest, type MonteCarloResult } from '@/lib/quant/backtest/monte-carlo';
 
 // 类型（移入新文件后，保留供当前页面组件使用）
 // ==================== 类型 ====================
@@ -598,7 +600,7 @@ function WatchlistMonitor({ onGoPro, onShowDetail }: { onGoPro: (tab: string) =>
             signalReason = parts.join(' · ');
           }
 
-          return { code: c.code, name: c.name, price: q.price, changePercent: q.changePercent, volume: q.volume, amount: q.amount, signal, signalReason };
+          return { code: c.code, name: q.name || c.name, price: q.price, changePercent: q.changePercent, volume: q.volume, amount: q.amount, signal, signalReason };
         });
         setItems(newItems);
         // 广播给异动检测器（用 CustomEvent，同窗口可监听）
@@ -1315,6 +1317,78 @@ export function BacktestResultView({ result }: { result: any }) {
   const { daily, longStats, longShortStats, benchStats, totalDays, startDate, endDate, warnings, ms, config } = result;
   const showShort = !!longShortStats;
 
+  // ---- 蒙特卡洛状态 ----
+  const [mcResult, setMcResult] = useState<MonteCarloResult | null>(null);
+  const [mcLoading, setMcLoading] = useState(false);
+
+  // ---- Barra 优化状态 ----
+  const [optResult, setOptResult] = useState<{ before: any[]; after: any[] } | null>(null);
+  const [optLoading, setOptLoading] = useState(false);
+
+  // 运行蒙特卡洛
+  const handleMonteCarlo = () => {
+    setMcLoading(true);
+    setMcResult(null);
+    // 取 long-only 日收益
+    const longDailyReturns = daily.map((d: any) => d.longDailyReturn);
+    setTimeout(() => {
+      const result = runMonteCarlo(longDailyReturns, 1000);
+      setMcResult(result);
+      setMcLoading(false);
+    }, 0);
+  };
+
+  // 运行风险优化
+  const handleRiskOptimize = () => {
+    setOptLoading(true);
+    setOptResult(null);
+    // 取最近一日 Top 持仓构建候选
+    const lastDay = daily[daily.length - 1];
+    // 用最近 Top 持仓（longTop）的代码构建候选（无因子暴露时使用默认值）
+    const topCodes = lastDay.longTop || [];
+    if (topCodes.length === 0) {
+      toast.error('无持仓数据，无法执行风险优化');
+      setOptLoading(false);
+      return;
+    }
+    // 等权权重作为 before
+    const equalWeight = 1 / topCodes.length;
+    const beforeWeights = topCodes.map((code: string) => ({
+      code,
+      weight: equalWeight,
+    }));
+    // 构造 BarraConfig
+    const candidates = topCodes.map((code: string) => ({
+      code,
+      industry: '__unknown__',
+      valuation: 0.5,
+      quality: 0.5,
+      momentum: 0.5,
+      reversal: 0.5,
+      moneyFlow: 0.5,
+      technical: 0.5,
+      turnover: 0.5,
+      wqAlpha: 0.5,
+      alpha: 60,
+    }));
+    const barraConfig: BarraConfig = {
+      candidates,
+      riskAversion: 1.0,
+      maxSingleWeight: 0.15,
+      maxIndustryDeviation: 0.05,
+      minWeight: 0,
+    };
+    setTimeout(() => {
+      const opt = optimizePortfolio(barraConfig);
+      const afterWeights = opt.weights.map(w => ({
+        code: w.code,
+        weight: w.weight,
+      }));
+      setOptResult({ before: beforeWeights, after: afterWeights });
+      setOptLoading(false);
+    }, 0);
+  };
+
   // 绘制权益曲线（用 SVG）
   const W = 600, H = 200;
   const navKeys: { key: string; color: string; dash: string; label: string }[] = [
@@ -1408,6 +1482,96 @@ export function BacktestResultView({ result }: { result: any }) {
           ))}
         </div>
       </div>
+
+      {/* 高级分析按钮区 */}
+      <div className="flex items-center gap-2 flex-wrap">
+        {/* 蒙特卡洛测试按钮 */}
+        <button
+          onClick={handleMonteCarlo}
+          disabled={mcLoading}
+          className="text-xs px-3 py-1.5 rounded-lg border border-violet-700/60 bg-violet-900/30 hover:bg-violet-800/40 hover:border-violet-500 text-violet-300 transition-colors flex items-center gap-1 disabled:opacity-40"
+        >
+          {mcLoading ? '⏳ 计算中…' : '🎲 蒙特卡洛测试'}
+        </button>
+        {/* 风险优化按钮 */}
+        <button
+          onClick={handleRiskOptimize}
+          disabled={optLoading}
+          className="text-xs px-3 py-1.5 rounded-lg border border-amber-700/60 bg-amber-900/30 hover:bg-amber-800/40 hover:border-amber-500 text-amber-300 transition-colors flex items-center gap-1 disabled:opacity-40"
+        >
+          {optLoading ? '⏳ 优化中…' : '🛡️ 风险优化'}
+        </button>
+      </div>
+
+      {/* 蒙特卡洛结果展示 */}
+      {mcResult && (
+        <div className="bg-slate-950/50 border border-violet-800/40 rounded-lg p-3">
+          <div className="text-xs text-violet-300 mb-2 font-bold">🎲 蒙特卡洛测试（{mcResult.iterations} 次 Bootstrap 重采样 · 95% 置信区间）</div>
+          <div className="grid grid-cols-3 gap-2 text-[10px]">
+            <div>
+              <div className="text-slate-500 mb-1">年化收益</div>
+              <div className="space-y-0.5">
+                <div className="flex justify-between"><span className="text-slate-400">P5</span><span className="text-red-400 font-mono">{mcResult.annualizedReturn.p5.toFixed(2)}%</span></div>
+                <div className="flex justify-between"><span className="text-slate-400">P50</span><span className="text-white font-bold font-mono">{mcResult.annualizedReturn.p50.toFixed(2)}%</span></div>
+                <div className="flex justify-between"><span className="text-slate-400">P95</span><span className="text-emerald-400 font-mono">{mcResult.annualizedReturn.p95.toFixed(2)}%</span></div>
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500 mb-1">最大回撤</div>
+              <div className="space-y-0.5">
+                <div className="flex justify-between"><span className="text-slate-400">P5</span><span className="text-red-400 font-mono">{mcResult.maxDrawdown.p5.toFixed(2)}%</span></div>
+                <div className="flex justify-between"><span className="text-slate-400">P50</span><span className="text-white font-bold font-mono">{mcResult.maxDrawdown.p50.toFixed(2)}%</span></div>
+                <div className="flex justify-between"><span className="text-slate-400">P95</span><span className="text-emerald-400 font-mono">{mcResult.maxDrawdown.p95.toFixed(2)}%</span></div>
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500 mb-1">Sharpe</div>
+              <div className="space-y-0.5">
+                <div className="flex justify-between"><span className="text-slate-400">P5</span><span className="text-red-400 font-mono">{mcResult.sharpe.p5.toFixed(2)}</span></div>
+                <div className="flex justify-between"><span className="text-slate-400">P50</span><span className="text-white font-bold font-mono">{mcResult.sharpe.p50.toFixed(2)}</span></div>
+                <div className="flex justify-between"><span className="text-slate-400">P95</span><span className="text-emerald-400 font-mono">{mcResult.sharpe.p95.toFixed(2)}</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Barra 风险优化结果展示 */}
+      {optResult && (
+        <div className="bg-slate-950/50 border border-amber-800/40 rounded-lg p-3">
+          <div className="text-xs text-amber-300 mb-2 font-bold">🛡️ Barra 风险优化 — 优化前后权重对比</div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-[10px] font-mono">
+              <thead>
+                <tr className="text-slate-500 border-b border-slate-700/50">
+                  <th className="text-left py-1 px-2">股票</th>
+                  <th className="text-right py-1 px-2">优化前权重</th>
+                  <th className="text-right py-1 px-2">优化后权重</th>
+                  <th className="text-right py-1 px-2">变化</th>
+                </tr>
+              </thead>
+              <tbody>
+                {optResult.after.map((item, i) => {
+                  const before = optResult.before.find(b => b.code === item.code);
+                  const beforeW = before ? before.weight : 0;
+                  const afterW = item.weight;
+                  const diff = afterW - beforeW;
+                  return (
+                    <tr key={item.code} className="border-b border-slate-800/30 hover:bg-slate-800/20">
+                      <td className="py-1 px-2 text-slate-300">{item.code.slice(0, 9)}</td>
+                      <td className="py-1 px-2 text-right text-slate-400">{(beforeW * 100).toFixed(2)}%</td>
+                      <td className="py-1 px-2 text-right text-amber-300">{(afterW * 100).toFixed(2)}%</td>
+                      <td className={`py-1 px-2 text-right ${diff >= 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                        {diff >= 0 ? '+' : ''}{(diff * 100).toFixed(2)}%
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1514,8 +1678,8 @@ function AutoTradeJournal() {
   const filtered = useMemo(() => {
     const q = searchCode.trim().toLowerCase();
     return ap.orders.filter(o => {
-      if (filterSource === 'auto' && !ap.tradingCodes.includes(o.code)) return false;
-      if (filterSource === 'manual' && ap.tradingCodes.includes(o.code)) return false;
+      if (filterSource === 'auto' && !(o.source === 'auto' || (!o.source && ap.tradingCodes.includes(o.code)))) return false;
+      if (filterSource === 'manual' && !(o.source === 'manual' || (!o.source && !ap.tradingCodes.includes(o.code)))) return false;
       if (filterDirection !== 'all' && o.direction !== filterDirection) return false;
       if (filterStatus !== 'all' && o.status !== filterStatus) return false;
       if (q) {
@@ -1529,11 +1693,15 @@ function AutoTradeJournal() {
   // 取最近 20 条（或全部）
   const display = showAll ? filtered : filtered.slice(0, 20);
 
-  // 统计：自动驾驶成交笔数（用 code 在 tradingCodes 中判断）
+  // 统计：按来源分（新数据走 source 字段，旧数据用 tradingCodes 兜底）
   const autoFilled = ap.orders.filter(o =>
-    o.status === 'filled' && ap.tradingCodes.includes(o.code)
+    o.status === 'filled' && (o.source === 'auto' || (!o.source && ap.tradingCodes.includes(o.code)))
+  );
+  const manualFilled = ap.orders.filter(o =>
+    o.status === 'filled' && (o.source === 'manual' || (!o.source && !ap.tradingCodes.includes(o.code)))
   );
   const todayAutoFilled = autoFilled.filter(o => isToday(o.timestamp));
+  const todayManualFilled = manualFilled.filter(o => isToday(o.timestamp));
 
   // 胜率统计（基于"已平仓"的买卖配对：先买后卖为一次完整交易）
   // 简化口径：以"卖单"作为平仓，对比其价格与最近一次"买"价，盈利=胜
@@ -1573,7 +1741,7 @@ function AutoTradeJournal() {
       <div className="flex items-center justify-between mb-3">
         <div>
           <h2 className="text-lg font-bold text-slate-100 flex items-center gap-2">
-            自动驾驶流水
+            交易流水
             {ap.isAutoPilot && (
               <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-cyan-900/50 text-cyan-300 border border-cyan-700/60">
                 🤖 实时
@@ -1582,8 +1750,9 @@ function AutoTradeJournal() {
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
             累计 {ap.orders.length} 条订单 · 已过滤 {filtered.length} 条 ·
-            <span className="text-cyan-400"> 🤖 自动 {autoFilled.length} 笔</span> ·
-            <span className="text-emerald-400"> 📅 今日 {todayAutoFilled.length} 笔</span>
+            <span className="text-cyan-400"> 🤖 自动 {autoFilled.length} 笔</span>
+            {manualFilled.length > 0 && <span className="text-slate-400"> · 👆 手动 {manualFilled.length} 笔</span>} ·
+            <span className="text-slate-400"> 📅 今日 {todayAutoFilled.length + todayManualFilled.length} 笔</span>
             {totalClosed > 0 && (
               <span className="ml-2 text-amber-300">
                 · 胜率 {winRate.toFixed(0)}% ({wins}胜{losses > 0 ? `/${losses}负` : ''}/{totalClosed})
@@ -1639,7 +1808,11 @@ function AutoTradeJournal() {
           </thead>
           <tbody>
             {display.map(o => {
-              const isAuto = ap.tradingCodes.includes(o.code);
+              const isAuto = o.source === 'auto';
+              const isManual = o.source === 'manual';
+              // 无 source 字段的旧数据：通过 tradingCodes 兜底推断
+              const isAutoFallback = !o.source && ap.tradingCodes.includes(o.code);
+              const labelAuto = isAuto || isAutoFallback;
               const isFilled = o.status === 'filled';
               return (
                 <tr key={o.id} className="border-b border-slate-800/50 hover:bg-slate-800/30">
@@ -1647,19 +1820,19 @@ function AutoTradeJournal() {
                     {formatOrderTime(o.timestamp)}
                   </td>
                   <td className="px-3 py-2">
-                    {isAuto ? (
+                    {labelAuto ? (
                       <span
                         className={`text-[10px] px-1.5 py-0.5 rounded ${
                           isFilled
                             ? 'bg-cyan-900/50 text-cyan-300 border border-cyan-700/50'
                             : 'bg-slate-800 text-slate-500 border border-slate-700'
                         }`}
-                        title="该股票在策略池中：此单大概率由自动驾驶策略触发"
+                        title="来源：自动驾驶"
                       >
                         🤖 自动
                       </span>
                     ) : (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700" title="不在策略池中：手动下单">
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700" title="来源：手动买卖">
                         👆 手动
                       </span>
                     )}
@@ -1911,7 +2084,7 @@ function PortfolioOverlapAnalysis() {
   // 模拟器持仓 + 盈亏 也来自 ap（它每 5s 拉一次 /api/simulator，里面有 account.positions）
   // 但 useAutoPilot 只暴露 isRunning/isAutoPilot/tradingCodes/totalAssets/totalPnL/orders
   // 所以我们直接 fetch
-  const [positions, setPositions] = useState<{ code: string; name: string; compositeScore?: number; unrealizedPnLPct: number }[]>([]);
+  const [positions, setPositions] = useState<{ code: string; name: string; compositeScore?: number; unrealizedPnLPct: number; marketValue: number; volume: number; avgCost: number; currentPrice: number }[]>([]);
   const [loading, setLoading] = useState(true);
 
   // 拉推荐
@@ -1997,6 +2170,10 @@ function PortfolioOverlapAnalysis() {
               name: resolvedName,
               compositeScore: stockInfoMap[normCode]?.compositeScore,
               unrealizedPnLPct: p.avgCost > 0 ? ((p.currentPrice - p.avgCost) / p.avgCost) * 100 : 0,
+              marketValue: p.marketValue || 0,
+              volume: p.volume || 0,
+              avgCost: p.avgCost || 0,
+              currentPrice: p.currentPrice || 0,
             };
           }));
         }
@@ -2011,19 +2188,29 @@ function PortfolioOverlapAnalysis() {
   if (loading || topPicks.length === 0 || positions.length === 0) return null;
 
   const topCodes = new Set(topPicks.map(t => t.code));
-  const overlap = positions.filter(p => topCodes.has(p.code));
+  const normalizeCode = (c: string): string => {
+    const cleaned = c.trim().toLowerCase();
+    if (cleaned.startsWith('sh') || cleaned.startsWith('sz')) return cleaned;
+    if (cleaned.endsWith('.sh')) return 'sh' + cleaned.slice(0, -3);
+    if (cleaned.endsWith('.sz')) return 'sz' + cleaned.slice(0, -3);
+    return cleaned;
+  };
+  const normTopCodes = new Set(topPicks.map(t => normalizeCode(t.code)));
+  const overlap = positions.filter(p => normTopCodes.has(normalizeCode(p.code)));
   const overlapPct = (overlap.length / positions.length) * 100;
 
   // 给重叠的持仓打分
   const overlapWithScore = overlap.map(p => {
-    const t = topPicks.find(t => t.code === p.code);
-    return { ...p, topScore: t?.compositeScore ?? 0, rank: topPicks.findIndex(t => t.code === p.code) + 1 };
+    const normPCode = normalizeCode(p.code);
+    const t = topPicks.find(t => normalizeCode(t.code) === normPCode);
+    return { ...p, topScore: t?.compositeScore ?? 0, rank: topPicks.findIndex(t => normalizeCode(t.code) === normPCode) + 1 };
   }).sort((a, b) => b.topScore - a.topScore);
 
   // 持仓但不在 Top10（漏掉的）
-  const notInTop = positions.filter(p => !topCodes.has(p.code));
+  const notInTop = positions.filter(p => !normTopCodes.has(normalizeCode(p.code)));
   // Top10 但未持仓（候选）
-  const notInHolding = topPicks.filter(t => !positions.find(p => p.code === t.code));
+  const normPosCodes = new Set(positions.map(p => normalizeCode(p.code)));
+  const notInHolding = topPicks.filter(t => !normPosCodes.has(normalizeCode(t.code)));
 
   // 综合诊断
   let diagnosis: { level: 'good' | 'ok' | 'warn'; icon: string; text: string };
@@ -2048,7 +2235,10 @@ function PortfolioOverlapAnalysis() {
             {diagnosis.icon} {overlapPct.toFixed(0)}% 重合
           </span>
         </h2>
-        <span className="text-xs text-slate-500">{diagnosis.text}</span>
+        <div className="flex items-center gap-3 text-xs text-slate-400">
+          <span>持仓总额: <span className="font-mono text-slate-200">¥{positions.reduce((s, p) => s + (p.marketValue || 0), 0).toLocaleString()}</span></span>
+          <span>{diagnosis.text}</span>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -2056,21 +2246,27 @@ function PortfolioOverlapAnalysis() {
         <div className="bg-slate-900 border border-emerald-800/30 rounded-xl p-3">
           <div className="text-xs text-emerald-400 font-semibold mb-2 flex items-center justify-between">
             <span>✅ 重合（{overlap.length}）</span>
-            <span className="text-slate-500 text-[10px]">持仓 + 在 Top10</span>
+            <div className="flex items-center gap-2">
+              <span className="text-slate-500 text-[10px]">持仓 + 在 Top10</span>
+              <span className="text-slate-400 font-mono text-[10px]">¥{(overlap.reduce((s, p) => s + (p.marketValue || 0), 0)).toLocaleString()}</span>
+            </div>
           </div>
           {overlapWithScore.length === 0 ? (
             <div className="text-xs text-slate-500 text-center py-3">无</div>
           ) : (
             <div className="space-y-1.5">
               {overlapWithScore.map(p => (
-                <div key={p.code} className="flex items-center justify-between text-xs">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <span className="text-amber-400 text-[10px]">#{p.rank}</span>
+                <div key={p.code} className="flex items-center justify-between text-[10px] py-1 border-b border-slate-800/50 last:border-0">
+                  <div className="flex items-center gap-1 min-w-0 w-[30%]">
+                    <span className="text-amber-400">#{p.rank}</span>
                     <span className="text-white truncate">{p.name}</span>
                   </div>
-                  <div className="flex items-center gap-2 flex-shrink-0">
-                    <span className="text-slate-500 font-mono text-[10px]">{p.compositeScore?.toFixed(0) ?? '-'}</span>
-                    <span className={`font-mono text-[10px] ${p.unrealizedPnLPct >= 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                  <div className="flex items-center gap-1.5 text-slate-400 font-mono">
+                    <span>{p.volume}股</span>
+                    <span className="text-slate-500">¥{p.avgCost.toFixed(2)}</span>
+                    <span className="text-white">¥{p.currentPrice.toFixed(2)}</span>
+                    <span className="text-slate-300">¥{(p.marketValue || 0).toLocaleString()}</span>
+                    <span className={`${p.unrealizedPnLPct >= 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
                       {p.unrealizedPnLPct >= 0 ? '+' : ''}{p.unrealizedPnLPct.toFixed(1)}%
                     </span>
                   </div>
@@ -2084,16 +2280,27 @@ function PortfolioOverlapAnalysis() {
         <div className="bg-slate-900 border border-amber-800/30 rounded-xl p-3">
           <div className="text-xs text-amber-400 font-semibold mb-2 flex items-center justify-between">
             <span>⚠️ 漏网（{notInTop.length}）</span>
-            <span className="text-slate-500 text-[10px]">持仓 + 不在 Top10</span>
+            <div className="flex items-center gap-2">
+              <span className="text-slate-500 text-[10px]">持仓 + 不在 Top10</span>
+              <span className="text-slate-400 font-mono text-[10px]">¥{(notInTop.reduce((s, p) => s + (p.marketValue || 0), 0)).toLocaleString()}</span>
+            </div>
           </div>
           {notInTop.length === 0 ? (
             <div className="text-xs text-slate-500 text-center py-3">无 · 持仓全部命中推荐</div>
           ) : (
             <div className="space-y-1.5">
               {notInTop.map(p => (
-                <div key={p.code} className="flex items-center text-xs">
-                  {/* 仅显示股票名称（参考候选区的简洁风格）；name 兜底：后端 → IDB → "—"（绝不再 fallback 到代码）*/}
-                  <span className="text-white truncate">{p.name || '—'}</span>
+                <div key={p.code} className="flex items-center justify-between text-[10px] py-1 border-b border-slate-800/50 last:border-0">
+                  <span className="text-white truncate w-[30%]">{p.name || '—'}</span>
+                  <div className="flex items-center gap-1.5 text-slate-400 font-mono">
+                    <span>{p.volume}股</span>
+                    <span className="text-slate-500">¥{p.avgCost.toFixed(2)}</span>
+                    <span className="text-white">¥{p.currentPrice.toFixed(2)}</span>
+                    <span className="text-slate-300">¥{(p.marketValue || 0).toLocaleString()}</span>
+                    <span className={`${p.unrealizedPnLPct >= 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                      {p.unrealizedPnLPct >= 0 ? '+' : ''}{p.unrealizedPnLPct.toFixed(1)}%
+                    </span>
+                  </div>
                 </div>
               ))}
             </div>
@@ -3230,7 +3437,7 @@ export default function QuantLitePage() {
                 onShowDetail={(s) => setSelectedDetail(s)}
               /></ErrorBoundary>
               <ErrorBoundary><BacktestPanel /></ErrorBoundary>
-              <ErrorBoundary><SimulatorSnapshot /></ErrorBoundary>
+              <ErrorBoundary><SimulatorSnapshot onShowDetail={(s) => setSelectedDetail(s)} /></ErrorBoundary>
               <ErrorBoundary><EquityCurveChart /></ErrorBoundary>
               <ErrorBoundary><RiskSettingsPanel /></ErrorBoundary>
               <ErrorBoundary><PortfolioOverlapAnalysis /></ErrorBoundary>

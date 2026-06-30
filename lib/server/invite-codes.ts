@@ -180,28 +180,31 @@ export async function checkInviteCookie(): Promise<{
  *   - invited=true 时 userId = username
  *   - invited=false 时 userId = `guest_<guestId>`（每个浏览器独立）
  */
-export async function getServerUserId(): Promise<{
+export async function getServerUserId(explicitUserId?: string): Promise<{
   userId: string;
   invited: boolean;
   username: string;
 }> {
+  // 优先：显式传入的 userId（前端登录后 localStorage 存储，跨设备同步）
+  if (explicitUserId && explicitUserId !== 'guest_anonymous') {
+    return { userId: explicitUserId, invited: true, username: explicitUserId };
+  }
+
+  // 其次：invite cookie
   const invite = await checkInviteCookie();
   if (invite.invited && invite.username) {
     return { userId: invite.username, invited: true, username: invite.username };
   }
 
-  // 游客：从 openmaic_guest_id cookie 取（middleware 保证一定有）
+  // 最后：游客
   try {
     const cookieStore = await cookies();
     const guestId = cookieStore.get('openmaic_guest_id')?.value;
     if (guestId) {
       return { userId: `guest_${guestId}`, invited: false, username: '' };
     }
-  } catch {
-    /* ignore */
-  }
+  } catch { /* ignore */ }
 
-  // 兜底：万一 cookie 丢失，返回固定 anonymous（仅极端边界情况）
   return { userId: 'guest_anonymous', invited: false, username: '' };
 }
 

@@ -171,6 +171,43 @@ export async function fetchFinancials(code: string): Promise<FinancialData> {
 }
 
 /**
+ * P1-5: 腾讯行情作为第三备用财务源
+ * qt.gtimg.cn 可获取 PE/EPS/总市值，部分填补东财失败时的空缺
+ */
+async function fetchFinancialsFromTencent(code: string): Promise<Partial<FinancialData>> {
+  const [num, suffix] = code.split('.');
+  const qtSuffix = suffix === 'SH' ? 'sh' : 'sz';
+  const url = `https://qt.gtimg.cn/q=${qtSuffix}${num}`;
+  try {
+    const { default: https } = await import('node:https');
+    const text = await new Promise<string>((resolve, reject) => {
+      https.get(url, { timeout: 5000 }, (res) => {
+        if (res.statusCode !== 200) { reject(new Error(`HTTP ${res.statusCode}`)); return; }
+        const bufs: Buffer[] = [];
+        res.on('data', (c: Buffer) => bufs.push(c));
+        res.on('end', () => {
+          const { TextDecoder } = require('node:util');
+          resolve(new TextDecoder('gbk').decode(Buffer.concat(bufs)));
+        });
+      }).on('error', reject).on('timeout', function(this: any) { this.destroy(); reject(new Error('timeout')); });
+    });
+    const m = text.match(/v_\w+="(.*)"/);
+    if (!m) return {};
+    const parts = m[1].split('~');
+    if (parts.length < 46) return {};
+    // 腾讯 qt 字段参考：
+    // parts[39]=PE(TTM), parts[43]=EPS, parts[44]=?, parts[45]=总市值(亿)
+    return {
+      pe: parseFloat(parts[39]) || 0,
+      eps: parseFloat(parts[43]) || 0,
+      marketCap: (parseFloat(parts[45]) || 0) * 1e8, // 亿 → 元
+    };
+  } catch {
+    return {};
+  }
+}
+
+/**
  * 财务数据 from 东财 datacenter
  * 路径：RPT_F10_FINANCE_MAINFINADATA
  * 接口：https://datacenter.eastmoney.com/securities/api/data/v1/get?reportName=RPT_F10_FINANCE_MAINFINADATA&...
@@ -227,9 +264,24 @@ async function fetchFinancialsFromHis(code: string, defaults: FinancialData): Pr
       netProfit: parseFloat(latest.JLR || latest.NETPROFIT || '0') || 0,
     };
   } catch (e) {
-    console.warn(`[fetchFinancials] ${code} fetch error: ${(e as Error).message}, fallback to defaults`);
-    return defaults;
+    console.warn(`[fetchFinancials] ${code} fetch error: ${(e as Error).message}, trying tencent fallback`);
   }
+  
+  // P1-5: 第三源 — 腾讯行情（PE/EPS/市值），最后防线
+  try {
+    const tx = await fetchFinancialsFromTencent(code);
+    if (tx.pe && tx.pe > 0) {
+      console.log(`[fetchFinancials] ${code} recovered via tencent: PE=${tx.pe}`);
+      return {
+        ...defaults,
+        pe: tx.pe || defaults.pe,
+        eps: tx.eps || defaults.eps,
+        marketCap: tx.marketCap || defaults.marketCap,
+      };
+    }
+  } catch {}
+  
+  return defaults;
 }
 
 // -- 主入口：组装 FactorRawValues --------------------

@@ -1,3 +1,9 @@
+import { syncFactorWeights, syncFactorIcHistory, clearFactorIcHistory as clearServerIcHistory } from '@/lib/quant/sync/user-data-sync';
+
+const _getUserId = () => typeof window !== 'undefined'
+  ? (localStorage.getItem('quant_invite_username') || localStorage.getItem('quant_local_user_id') || '')
+  : '';
+
 /**
  * 因子中文名映射（IC/IR 因子名 → 中文标签）
  */
@@ -35,12 +41,18 @@ export const IC_TO_SCREENER_KEY: Record<string, string> = {
  * 连续 N 次 IC<0 视为因子失效（信号已反转或失效）
  */
 export const DEGRADATION_CONFIG = {
+  /** IC 衰减斜率阈值：最近 N 期线性回归斜率 < 此值（且持续下降）时警告 */
+  DECAY_SLOPE_THRESHOLD: -0.01,
+  /** 斜率监测窗口：取最近多少期 */
+  SLOPE_WINDOW: 20,
+  /** 斜率持续走弱的期数阈值 */
+  CONSECUTIVE_DECLINE_THRESHOLD: 5,
   /** 连续多少次 IC<0 触发降权（默认 3） */
   CONSECUTIVE_NEG_THRESHOLD: 3,
   /** 失效后权重乘数（0.3 = 降权到 30%） */
   DEGRADED_WEIGHT_MULTIPLIER: 0.3,
-  /** 历史 IC 序列最大保留条数（环形缓冲） */
-  MAX_HISTORY_PER_FACTOR: 10,
+  /** 历史 IC 序列最大保留条数（环形缓冲），60 条 ≈ 3 个月交易日，用于 IC 衰减监测 */
+  MAX_HISTORY_PER_FACTOR: 60,
 };
 
 
@@ -90,13 +102,28 @@ const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 export function recordFactorIC(factorName: string, icMean: number): {
   consecutiveNegIC: number;
   degraded: boolean;
+  slope: number;           // 最近 N 期 IC 斜率（正=上升，负=下降）
+  slopeDeclineCount: number; // 连续下降期数
 } {
   const history = _icHistory.get(factorName) || [];
   history.push(icMean);
   if (history.length > DEGRADATION_CONFIG.MAX_HISTORY_PER_FACTOR) {
-    history.shift(); // 弹出最旧的
+    history.shift();
   }
   _icHistory.set(factorName, history);
+
+  // 持久化到服务端
+  const userId = _getUserId();
+  if (userId) {
+    syncFactorIcHistory(userId, [{
+      id: `ic_${factorName}_${Date.now()}`,
+      user_id: userId,
+      factor_name: factorName,
+      ic_mean: icMean,
+      period: '5d',
+      recorded_at: Math.floor(Date.now() / 1000),
+    }]);
+  }
 
   // 计算末尾连续负 IC 次数
   let consecutiveNegIC = 0;
@@ -104,13 +131,50 @@ export function recordFactorIC(factorName: string, icMean: number): {
     if (history[i] < 0) consecutiveNegIC++;
     else break;
   }
-  const degraded = consecutiveNegIC >= DEGRADATION_CONFIG.CONSECUTIVE_NEG_THRESHOLD;
-  return { consecutiveNegIC, degraded };
+
+  // IC 衰减斜率监测：最近 N 期线性回归
+  let slope = 0;
+  let slopeDeclineCount = 0;
+  const window = Math.min(history.length, DEGRADATION_CONFIG.SLOPE_WINDOW);
+  if (window >= 5) {
+    const slice = history.slice(history.length - window);
+    // 最小二乘法线性回归
+    const n = slice.length;
+    let sumX = 0, sumY = 0, sumXY = 0, sumX2 = 0;
+    for (let i = 0; i < n; i++) {
+      sumX += i;
+      sumY += slice[i];
+      sumXY += i * slice[i];
+      sumX2 += i * i;
+    }
+    const denom = n * sumX2 - sumX * sumX;
+    if (denom > 0) {
+      slope = (n * sumXY - sumX * sumY) / denom;
+    }
+    // 连续下降期数：从末尾往前数，IC 值递减的次数
+    for (let i = slice.length - 1; i >= 1; i--) {
+      if (slice[i] < slice[i - 1]) slopeDeclineCount++;
+      else break;
+    }
+  }
+
+  // 降权条件：连续负 IC 或 IC 斜率显著为负且持续下降
+  const degradedByConsecutiveNeg = consecutiveNegIC >= DEGRADATION_CONFIG.CONSECUTIVE_NEG_THRESHOLD;
+  const degradedByDecay = slope < DEGRADATION_CONFIG.DECAY_SLOPE_THRESHOLD
+    && slopeDeclineCount >= DEGRADATION_CONFIG.CONSECUTIVE_DECLINE_THRESHOLD;
+  const degraded = degradedByConsecutiveNeg || degradedByDecay;
+
+  return { consecutiveNegIC, degraded, slope, slopeDeclineCount };
 }
 
 /** P2-2 修复：清空 IC 历史（用户重置或换 regime） */
 export function clearICHistory(): void {
   _icHistory.clear();
+  // 同步清空服务端
+  const userId = _getUserId();
+  if (userId) {
+    clearServerIcHistory(userId);
+  }
 }
 
 /** P2-2 修复：获取 IC 历史（调试用） */
@@ -124,7 +188,7 @@ export function setCachedWeights(weights: FactorWeight[], period: string, regime
   const degradedFactors: string[] = [];
 
   for (const w of weights) {
-    const { consecutiveNegIC, degraded } = recordFactorIC(w.factorName, w.icMean);
+    const { consecutiveNegIC, degraded, slope, slopeDeclineCount } = recordFactorIC(w.factorName, w.icMean);
     w.consecutiveNegIC = consecutiveNegIC;
     if (degraded) {
       w.degraded = true;
@@ -132,10 +196,13 @@ export function setCachedWeights(weights: FactorWeight[], period: string, regime
       w.weight = Math.round(w.weight * DEGRADATION_CONFIG.DEGRADED_WEIGHT_MULTIPLIER * 10) / 10;
       w.reason = `⚠️ ${w.reason}（连续 ${consecutiveNegIC} 次 IC<0，权重自动降为 ${DEGRADATION_CONFIG.DEGRADED_WEIGHT_MULTIPLIER * 100}%）`;
       degradedFactors.push(w.factorName);
+      const decayReason = slopeDeclineCount >= DEGRADATION_CONFIG.CONSECUTIVE_DECLINE_THRESHOLD
+        ? `斜率 ${slope.toFixed(4)} < ${DEGRADATION_CONFIG.DECAY_SLOPE_THRESHOLD}（连续 ${slopeDeclineCount} 期下降）`
+        : `连续 ${consecutiveNegIC} 次 IC<0`;
       degradationWarnings.push({
         factorName: w.factorName,
         consecutiveNegIC,
-        reason: `连续 ${consecutiveNegIC} 次 IC<0（IC=${w.icMean.toFixed(4)}），因子已失效，权重自动降为 ${DEGRADATION_CONFIG.DEGRADED_WEIGHT_MULTIPLIER * 100}%`,
+        reason: `${decayReason}（IC=${w.icMean.toFixed(4)}），因子已失效，权重自动降为 ${DEGRADATION_CONFIG.DEGRADED_WEIGHT_MULTIPLIER * 100}%`,
       });
     }
   }
@@ -156,6 +223,22 @@ export function setCachedWeights(weights: FactorWeight[], period: string, regime
   } else {
     console.log(`[WeightCache] Cached ${weights.length} factor weights (period=${period}, regime=${regime})`);
   }
+
+  // 持久化权重到服务端
+  const _userId = _getUserId();
+  if (_userId && _cached) {
+    syncFactorWeights(_userId, {
+      id: `fw_${period}_${regime}_${Date.now()}`,
+      user_id: _userId,
+      period,
+      regime,
+      weights: JSON.stringify(Object.fromEntries(_cached.weights.map(w => [w.factorName, w.weight]))),
+      source: _cached.weights.some(w => w.reason.includes('IC')) ? 'ic' : 'default',
+      degradation_report: _cached.degradationReport ? JSON.stringify(_cached.degradationReport) : null,
+      created_at: Math.floor(Date.now() / 1000),
+    });
+  }
+
   return _cached;
 }
 

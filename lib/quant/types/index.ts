@@ -39,6 +39,9 @@ export type OrderType = 'market' | 'limit';
 /** 订单状态 */
 export type OrderStatus = 'pending' | 'filled' | 'partial' | 'cancelled' | 'rejected';
 
+/** 订单来源 */
+export type OrderSource = 'auto' | 'manual';
+
 /** 订单 */
 export interface Order {
   id: string;
@@ -50,6 +53,7 @@ export interface Order {
   filledVolume: number;// 已成交数量
   status: OrderStatus;
   timestamp: number;
+  source?: OrderSource; // 来源：auto=自动驾驶, manual=手动
 }
 
 /** 持仓 */
@@ -69,6 +73,7 @@ export interface Account {
   frozen: number;      // 冻结资金
   totalAssets: number; // 总资产
   totalPnL: number;    // 总盈亏
+  initialCash: number; // 初始资金
   positions: Position[];
 }
 

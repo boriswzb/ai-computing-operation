@@ -254,29 +254,195 @@ function alpha6(bars: KBar[]): number {
   return -corr[corr.length - 1] * 100;
 }
 
-// -- 主入口：跑全部 10 alpha 返回复合分 ----------------
+// =======================================================
+// -- Alpha#11 到 Alpha#20（新加，使用 (closes,opens,highs,lows,vols) 签名）
+// =======================================================
+
+// -- Alpha#11: (close - open) / (high - low) × rank(volume) ----
 /**
- * 跑全部 10 个 alpha，综合成一个分数
- * - 各 alpha 标准化到 -1 ~ +1
- * - 用 rank 复合（不直接相加，避免量纲不齐）
- * - 输出 -100 ~ +100
+ * Alpha#11: 日内动量×量 — 收盘相对开盘位置，经成交量排名加权
  */
-export function computeWQAlphas(bars: KBar[]): number {
-  if (bars.length < 30) return 0;
-  const alphas = [
-    alpha12(bars),
-    alpha14(bars),
-    alpha23(bars),
-    alpha28(bars),
-    alpha33(bars),
-    alpha41(bars),
-    alpha46(bars),
-    alpha54(bars),
-    alpha57(bars),
-    alpha6(bars),
-  ];
-  // 等权相加（已各自归一化到 -100~100 范围）
-  return alphas.reduce((a, b) => a + b, 0) / alphas.length;
+function alpha11(
+  closes: number[], opens: number[], highs: number[], lows: number[], vols: number[],
+): number {
+  if (closes.length < 5) return 0;
+  const i = closes.length - 1;
+  const range = highs[i] - lows[i];
+  if (range === 0) return 0;
+  return ((closes[i] - opens[i]) / range) * rank(vols)[i] * 100;
+}
+
+// -- Alpha#12: rank(close - vwap) ----------------------------
+/**
+ * Alpha#12: 盘中价格位置 — 收盘价相对累计 VWAP 的时间序列分位
+ */
+function alpha12_(
+  closes: number[], opens: number[], highs: number[], lows: number[], vols: number[],
+): number {
+  if (closes.length < 5) return 0;
+  const n = closes.length;
+  const diffs = new Array(n).fill(0);
+  for (let j = 1; j < n; j++) {
+    const subVol = vols.slice(0, j + 1).reduce((a, b) => a + b, 0);
+    if (subVol > 0) {
+      const subVwap = closes.slice(0, j + 1).reduce((sum, cv, k) => sum + cv * vols[k], 0) / subVol;
+      diffs[j] = closes[j] - subVwap;
+    }
+  }
+  return (rank(diffs)[n - 1] - 0.5) * 200;
+}
+
+// -- Alpha#13: (close - sma(close,5)) / sma(close,5) × 100 ---
+/**
+ * Alpha#13: 短期偏离 — 收盘价相对 5 日均线的百分比偏离
+ */
+function alpha13(
+  closes: number[], opens: number[], highs: number[], lows: number[], vols: number[],
+): number {
+  if (closes.length < 6) return 0;
+  const i = closes.length - 1;
+  const sma5 = sma(closes, 5)[i];
+  if (sma5 === 0) return 0;
+  return ((closes[i] - sma5) / sma5) * 100;
+}
+
+// -- Alpha#14: rank(high / sma(high,20)) ---------------------
+/**
+ * Alpha#14: 高位突破 — 当前高点相对 20 日高均线的时间序列 rank
+ */
+function alpha14_(
+  closes: number[], opens: number[], highs: number[], lows: number[], vols: number[],
+): number {
+  if (highs.length < 21) return 0;
+  const i = highs.length - 1;
+  const sma20 = sma(highs, 20);
+  const ratios = highs.map((h, j) => (j >= 19 && sma20[j] !== 0) ? h / sma20[j] : 1);
+  return (rank(ratios)[i] - 0.5) * 200;
+}
+
+// -- Alpha#15: rank(low / sma(low,20)) -----------------------
+/**
+ * Alpha#15: 低位反弹 — 当前低点相对 20 日低均线的时间序列 rank
+ */
+function alpha15(
+  closes: number[], opens: number[], highs: number[], lows: number[], vols: number[],
+): number {
+  if (lows.length < 21) return 0;
+  const i = lows.length - 1;
+  const sma20 = sma(lows, 20);
+  const ratios = lows.map((l, j) => (j >= 19 && sma20[j] !== 0) ? l / sma20[j] : 1);
+  return (rank(ratios)[i] - 0.5) * 200;
+}
+
+// -- Alpha#16: (volume - sma(volume,5)) / sma(volume,5) × 100
+/**
+ * Alpha#16: 量能变化 — 成交量相对 5 日均量的百分比偏离
+ */
+function alpha16(
+  closes: number[], opens: number[], highs: number[], lows: number[], vols: number[],
+): number {
+  if (vols.length < 6) return 0;
+  const i = vols.length - 1;
+  const sma5 = sma(vols, 5)[i];
+  if (sma5 === 0) return 0;
+  return ((vols[i] - sma5) / sma5) * 100;
+}
+
+// -- Alpha#17: rank(close-sma10) × rank(volume/sma10) --------
+/**
+ * Alpha#17: 价量协同 — 价格偏离排名 × 成交量偏离排名
+ */
+function alpha17(
+  closes: number[], opens: number[], highs: number[], lows: number[], vols: number[],
+): number {
+  if (closes.length < 11) return 0;
+  const n = closes.length;
+  const sma10C = sma(closes, 10);
+  const sma10V = sma(vols, 10);
+  const closeDev = closes.map((c, j) => (j >= 9 && sma10C[j] !== 0) ? (c - sma10C[j]) / sma10C[j] : 0);
+  const volRatio = vols.map((v, j) => (j >= 9 && sma10V[j] !== 0) ? v / sma10V[j] : 1);
+  const r1 = rank(closeDev)[n - 1];
+  const r2 = rank(volRatio)[n - 1];
+  return (r1 * r2 - 0.5) * 200;
+}
+
+// -- Alpha#18: (high - low) / close --------------------------
+/**
+ * Alpha#18: 日内振幅 — 最高最低价差相对收盘价
+ */
+function alpha18(
+  closes: number[], opens: number[], highs: number[], lows: number[], vols: number[],
+): number {
+  if (closes.length < 2) return 0;
+  const i = closes.length - 1;
+  if (closes[i] === 0) return 0;
+  return ((highs[i] - lows[i]) / closes[i]) * 100;
+}
+
+// -- Alpha#19: rank(open / close) ----------------------------
+/**
+ * Alpha#19: 开盘收盘对比 — 开收比的时间序列 rank
+ */
+function alpha19(
+  closes: number[], opens: number[], highs: number[], lows: number[], vols: number[],
+): number {
+  if (closes.length < 2) return 0;
+  const ratios = opens.map((o, i) => closes[i] !== 0 ? o / closes[i] : 1);
+  return (rank(ratios)[closes.length - 1] - 0.5) * 200;
+}
+
+// -- Alpha#20: (close / sma(close,20) - 1) × 100 ------------
+/**
+ * Alpha#20: 中期趋势偏离 — 收盘价相对 20 日均线的百分比偏离
+ */
+function alpha20(
+  closes: number[], opens: number[], highs: number[], lows: number[], vols: number[],
+): number {
+  if (closes.length < 21) return 0;
+  const i = closes.length - 1;
+  const sma20 = sma(closes, 20)[i];
+  if (sma20 === 0) return 0;
+  return ((closes[i] / sma20) - 1) * 100;
+}
+
+// -- 主入口：跑全部 20 alpha 返回复合分 ----------------
+/**
+ * 跑全部 20 个 alpha，返回每个 alpha 的分数和复合分
+ * - 各 alpha 标准化到 -100 ~ +100
+ * - alpha1-alpha10 使用 (bars: KBar[]) 签名（原版）
+ * - alpha11-alpha20 使用 (closes,opens,highs,lows,vols) 签名
+ * - 输出：{ alpha1..alpha20, composite }
+ */
+export function computeWQAlphas(bars: KBar[]): Record<string, number> {
+  if (bars.length < 30) return {};
+  const c = closes(bars), o = opens(bars), h = highs(bars), l = lows(bars), v = vols(bars);
+  const result: Record<string, number> = {
+    // alpha1-alpha10（原版，bars 签名）
+    alpha1: alpha12(bars),
+    alpha2: alpha14(bars),
+    alpha3: alpha23(bars),
+    alpha4: alpha28(bars),
+    alpha5: alpha33(bars),
+    alpha6: alpha41(bars),
+    alpha7: alpha46(bars),
+    alpha8: alpha54(bars),
+    alpha9: alpha57(bars),
+    alpha10: alpha6(bars),
+    // alpha11-alpha20（新加，数列签名）
+    alpha11: alpha11(c, o, h, l, v),
+    alpha12: alpha12_(c, o, h, l, v),
+    alpha13: alpha13(c, o, h, l, v),
+    alpha14: alpha14_(c, o, h, l, v),
+    alpha15: alpha15(c, o, h, l, v),
+    alpha16: alpha16(c, o, h, l, v),
+    alpha17: alpha17(c, o, h, l, v),
+    alpha18: alpha18(c, o, h, l, v),
+    alpha19: alpha19(c, o, h, l, v),
+    alpha20: alpha20(c, o, h, l, v),
+  };
+  const values = Object.values(result);
+  result.composite = values.reduce((a, b) => a + b, 0) / values.length;
+  return result;
 }
 
 /**
@@ -293,10 +459,20 @@ export const WQ_ALPHA_INFO: { name: string; code: string; desc: string; weight: 
   { name: '高低位置', code: 'wq08', desc: '收盘在当日高低点中的位置（越低越高分）', weight: 10 },
   { name: '中长均线差', code: 'wq09', desc: '50日 - 200日均线差 / 收盘（趋势）', weight: 10 },
   { name: '开-量负相关', code: 'wq10', desc: '开盘价-成交量 10日负相关（出货信号）', weight: 7 },
+  { name: '日内动量×量', code: 'wq11', desc: '(close-open)/(high-low) × rank(volume) — 日内动量×量', weight: 8 },
+  { name: '盘中价格位置', code: 'wq12', desc: 'rank(close - vwap) — 收盘相对 VWAP 分位', weight: 8 },
+  { name: '短期偏离', code: 'wq13', desc: '(close-sma5)/sma5 × 100 — 5日偏离度', weight: 10 },
+  { name: '高位突破', code: 'wq14', desc: 'rank(high / sma(high,20)) — 高点相对 20 日高均线', weight: 8 },
+  { name: '低位反弹', code: 'wq15', desc: 'rank(low / sma(low,20)) — 低点相对 20 日低均线', weight: 8 },
+  { name: '量能变化', code: 'wq16', desc: '(volume - sma5)/sma5 × 100 — 5日量偏离', weight: 8 },
+  { name: '价量协同', code: 'wq17', desc: 'rank(close - sma10) × rank(volume/sma10) — 价量共振', weight: 10 },
+  { name: '日内振幅', code: 'wq18', desc: '(high - low) / close — 日内波动率', weight: 7 },
+  { name: '开盘收盘对比', code: 'wq19', desc: 'rank(open / close) — 开收比时序分位', weight: 7 },
+  { name: '中期趋势偏离', code: 'wq20', desc: '(close/sma20 - 1) × 100 — 20日偏离度', weight: 10 },
 ];
 
 /**
- * 10 alpha 的默认权重（和 WQ_ALPHA_INFO.weight 一致）
+ * 20 alpha 的默认权重（和 WQ_ALPHA_INFO.weight 一致）
  */
 export const WQ_ALPHA_WEIGHTS: Record<string, number> =
   Object.fromEntries(WQ_ALPHA_INFO.map(a => [a.code, a.weight]));

@@ -7,6 +7,7 @@ import { StockTable, toStockRow } from '@/components/quant/stock-table';
 import { ErrorBoundary } from '@/components/error-boundary';
 import { useAutoPilot } from '@/components/quant/auto-pilot-provider';
 import { getLocalUserId } from '@/lib/quant/db/user-identity';
+import { saveWatchlist } from '@/lib/quant/watchlist-sync';
 
 // ==================== 类型 ====================
 
@@ -215,6 +216,23 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
   });
   // 候选池规模：240/500/1000
   const [poolSize, setPoolSize] = useState<number>(240);
+  // 行业偏好
+  const [preferredIndustry, setPreferredIndustry] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    try { return localStorage.getItem('quant_preferred_industry') || ''; } catch { return ''; }
+  });
+  const [preferredRatio, setPreferredRatio] = useState<number>(() => {
+    if (typeof window === 'undefined') return 0;
+    try { return parseInt(localStorage.getItem('quant_preferred_ratio') || '0', 10); } catch { return 0; }
+  });
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try { localStorage.setItem('quant_preferred_industry', preferredIndustry); } catch {}
+  }, [preferredIndustry]);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try { localStorage.setItem('quant_preferred_ratio', String(preferredRatio)); } catch {}
+  }, [preferredRatio]);
   useEffect(() => {
     if (typeof window === 'undefined') return;
     try { localStorage.setItem('quant_long_momentum', useLongMomentum ? '1' : '0'); } catch { /* ignore */ }
@@ -657,7 +675,7 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
       // v1 旧 3-pillar 已废弃，所有路径统一走 v2 endpoint
       setRunProgress('正在计算 v2 多因子（8 大类 + 中性化 + WQ alpha）...');
       const buildV2Url = (filterFlags: boolean) =>
-        `/api/stock/factor-analysis-v2?action=scores&limit=80&forwardPeriod=${period === '5d' ? 5 : 20}&filterFlags=${filterFlags ? 'true' : 'false'}&weightMode=${useICWeight ? 'ic' : 'default'}&icHistory=${useICHistory ? '1' : '0'}&longMomentum=${useLongMomentum ? '1' : '0'}&poolSize=${poolSize}&nocache=1`;
+        `/api/stock/factor-analysis-v2?action=scores&limit=80&forwardPeriod=${period === '5d' ? 5 : 20}&filterFlags=${filterFlags ? 'true' : 'false'}&weightMode=${useICWeight ? 'ic' : 'default'}&icHistory=${useICHistory ? '1' : '0'}&longMomentum=${useLongMomentum ? '1' : '0'}&poolSize=${poolSize}${preferredIndustry ? `&preferredIndustry=${encodeURIComponent(preferredIndustry)}&preferredRatio=${preferredRatio}` : ''}&nocache=1`;
 
       const apiUrl = buildV2Url(true);
       const res = await fetch(apiUrl);
@@ -976,6 +994,8 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
       }
       const merged = Array.from(existingMap.values());
       localStorage.setItem('quant_watchlist', JSON.stringify(merged));
+      // 同步到服务端 SQLite
+      saveWatchlist(merged).catch(() => {});
       // 更新本地 inWatchlist 标记 + 通知 WatchlistMonitor 刷新
       setInWatchlist(new Set(merged.map(c => c.code)));
       window.dispatchEvent(new CustomEvent('quant:watchlist-changed', { detail: { codes } }));
@@ -1121,6 +1141,39 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
             >
               1k
             </button>
+          </div>
+          {/* 行业偏好：科技股占比 */}
+          <div className="flex items-center gap-1 bg-slate-800/60 rounded-lg p-0.5 border border-slate-700/50 w-fit">
+            <select
+              value={preferredIndustry}
+              onChange={e => setPreferredIndustry(e.target.value)}
+              className="text-[10px] px-1.5 py-1 bg-slate-700 text-slate-200 rounded border border-slate-600 outline-none cursor-pointer"
+              title="选择优先行业（不选则关闭行业偏好）"
+            >
+              <option value="">行业偏好: 关</option>
+              <option value="半导体,电子,计算机,通信设备">📱 科技股 (半导体/电子/计算机/通信)</option>
+              <option value="医药生物">💊 医药生物</option>
+              <option value="银行">🏦 银行</option>
+              <option value="证券">📈 证券</option>
+              <option value="白酒">🍶 白酒</option>
+              <option value="军工">⚔️ 军工</option>
+              <option value="房地产开发">🏠 房地产</option>
+            </select>
+            {preferredIndustry && (
+              <>
+                <input
+                  type="number"
+                  min={10}
+                  max={90}
+                  step={5}
+                  value={preferredRatio}
+                  onChange={e => setPreferredRatio(parseInt(e.target.value) || 0)}
+                  className="w-10 text-[10px] px-1 py-1 bg-slate-700 text-slate-200 rounded border border-slate-600 outline-none text-center"
+                  title="该行业在候选池中的占比（%）"
+                />
+                <span className="text-[10px] text-slate-400">%</span>
+              </>
+            )}
           </div>
           {/* v2 评分系统标签（v1 已废弃） */}
           <div className="col-span-1 flex items-center bg-slate-800/60 rounded-lg p-0.5 text-xs">

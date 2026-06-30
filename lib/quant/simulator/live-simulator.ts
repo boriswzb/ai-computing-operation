@@ -15,7 +15,11 @@ import { AdvancedPositionManager, StopConfig } from '../risk/position-manager';
 import { PositionSizer, PositionSizingConfig } from '../risk/position-sizer';
 import { MarketRegimeClassifier, MarketBreadthData } from '../market/market-regime';
 import { dataSourceManager } from '../data/data-source';
+import { simulatorPersistence } from '../store/simulator-persistence';
 import { WilliamsRStrategy, BiasStrategy, MFIStrategy, StochasticStrategy, VolumeBreakoutStrategy, CompositeStrategy } from '../strategies/new-strategies';
+import { HighDividendStrategy, LowVolatilityStrategy, DualLowCBStrategy } from '../strategies/v4-defensive-strategies';
+import { CircuitBreaker } from '../risk/circuit-breaker';
+import { StrategyRotator } from '../strategies/regime-rotator';
 
 // ==================== 策略工厂 ====================
 
@@ -27,6 +31,8 @@ function makeSingleStrategy(type: string): Strategy {
   if (type === 'stochastic')  return new StochasticStrategy();
   if (type === 'volume')      return new VolumeBreakoutStrategy();
   if (type === 'composite')   return new CompositeStrategy();
+  if (type === 'highdiv')    return new HighDividendStrategy();
+  if (type === 'lowvol')     return new LowVolatilityStrategy();
   // 基础策略
   switch (type) {
     case 'kdj':       return new KDJStrategy();
@@ -87,6 +93,8 @@ export class LiveSimulator {
   private buyRecords: BuyRecord[] = [];
   // Bug2 fix: 关联的账户ID（restore 时注入，用于成交时持久化 buyDate）
   private accountId: string | null = null;
+  /** 持久化用的 userId（restore 时注入） */
+  private persistUserId: string | null = null;
 
   /** 当日是否已写入净值（YYYYMMDD 字符串），避免重复 */
   private lastEquityRecordedDay: string | null = null;
@@ -105,6 +113,10 @@ export class LiveSimulator {
   private advancedStopManager: AdvancedPositionManager;
   /** 动态仓位管理器（ATR + Kelly） */
   private positionSizer: PositionSizer;
+  private circuitBreaker: CircuitBreaker;
+  private strategyRotator: StrategyRotator;
+  private tradePnLs: number[] = [];
+  private consecutiveLosses: number = 0;
   /** 市场状态分类器 */
   private marketClassifier: MarketRegimeClassifier;
   /** 当前市场状态（用于仓位调整） */
@@ -120,6 +132,7 @@ export class LiveSimulator {
       frozen: 0,
       totalAssets: initialCash,
       totalPnL: 0,
+      initialCash,
       positions: []
     };
 
@@ -140,9 +153,16 @@ export class LiveSimulator {
       accountBalance: initialCash,
       riskPerTrade: 0.02,       // 单笔最大风险2%
       maxPositionRatio: 0.30,  // 最大30%仓位
-      useKelly: false,          // 保守起见默认关闭Kelly
-      useVolatilityAdjust: true, // 波动率调整
+      useKelly: true,
+      useVolatilityAdjust: true,
     });
+    this.circuitBreaker = new CircuitBreaker({
+      bearMarketAutoDefense: true,
+      bearMarketMaxPositionRatio: 0.30,
+      dailyLossLimitPct: 0.05,
+      maxDrawdownPct: 0.20,
+    });
+    this.strategyRotator = new StrategyRotator();
     this.marketClassifier = new MarketRegimeClassifier();
   }
 
@@ -326,6 +346,34 @@ export class LiveSimulator {
     this.log('info', `预加载完成: ${this.tradingCodes.length} 支股票`);
   }
 
+  // ==================== P1-6: Kelly 动态统计 ====================
+
+  private recordTradePnL(pnlPct: number): void {
+    this.tradePnLs.push(pnlPct);
+    if (this.tradePnLs.length > 200) this.tradePnLs.shift();
+    if (pnlPct < 0) { this.consecutiveLosses++; }
+    else { this.consecutiveLosses = 0; }
+
+    const wins = this.tradePnLs.filter(p => p > 0);
+    const losses = this.tradePnLs.filter(p => p < 0);
+    const total = this.tradePnLs.length;
+    const recent = this.tradePnLs.slice(-20);
+    const recentWins = recent.filter(p => p > 0);
+
+    this.positionSizer.updateHistoricalStats({
+      totalTrades: total,
+      winRate: total > 0 ? wins.length / total : 0.5,
+      avgWin: wins.length > 0 ? wins.reduce((s, p) => s + p, 0) / wins.length : 0,
+      avgLoss: losses.length > 0 ? Math.abs(losses.reduce((s, p) => s + p, 0) / losses.length) : 0,
+      profitLossRatio: 1,
+      maxConsecutiveLoss: 0,
+      recentWinRate: recent.length > 0 ? recentWins.length / recent.length : 0.5,
+      recentTrades: recent.length,
+      currentConsecutiveLoss: this.consecutiveLosses,
+      currentDrawdown: this.circuitBreaker.getCurrentDrawdown(),
+    });
+  }
+
   // ==================== 更新循环 ====================
 
   private async update(): Promise<void> {
@@ -404,6 +452,35 @@ export class LiveSimulator {
         // 更新市场分类器
         this.marketClassifier.updateBars(cached);
 
+        const regimeResult = this.marketClassifier.analyze();
+        this.currentRegime = regimeResult.regime;
+
+        if (this.strategyRotator.needsRotation(regimeResult.regime)) {
+          const rotLog = this.strategyRotator.getRotationLog(regimeResult.regime);
+          this.log('rotation', rotLog);
+        }
+
+        this.circuitBreaker.resetDaily(this.account.totalAssets, todayStr);
+        const cb = this.circuitBreaker.check(regimeResult.regime, this.account.totalAssets);
+
+        const posCount = this.positionManager.getAllPositions().length;
+        this.positionSizer.setCurrentPositionCount(posCount);
+
+        if (cb.event) { this.log('circuit', '[CB] ' + cb.event.type + ': ' + cb.event.reason); }
+        if (cb.state !== 'normal') { this.log('circuit', '[CB] ' + cb.state + ': ' + cb.diagnosis); }
+
+        if (cb.triggerLiquidation) {
+          this.log('circuit', '[CB] TRIGGER LIQUIDATION: ' + cb.diagnosis);
+          const allPos = this.positionManager.getAllPositions();
+          for (const p of allPos) {
+            if (p.volume > 0) {
+              await this.submitOrder(p.code, 'short', p.volume, 'market', undefined, 'auto');
+            }
+          }
+          this.isAutoPilot = false;
+          this.log('circuit', '[CB] AutoPilot disabled after liquidation');
+        }
+
         if (this.isAutoPilot) {
           let signal: Signal | null = null;
 
@@ -431,6 +508,13 @@ export class LiveSimulator {
             }
           }
 
+          if (signal && signal.direction !== 'neutral') {
+            if (signal.direction === 'long' && !cb.allowNewPositions) {
+              const hasPos = !!this.positionManager.getPosition(code);
+              if (!hasPos) { signal = null; }
+              else if (!cb.allowAddPositions) { signal = null; }
+            }
+          }
           if (signal && signal.direction !== 'neutral') {
             this.notifySignal(signal);
             await this.executeSignal(signal, latestBar, todayStr);
@@ -542,7 +626,7 @@ export class LiveSimulator {
       if (sellVolume < 100) {
         this.log('warn', `${code} 减仓计算不足1手（${sellVolume}股），改为全平`);
         // 兜底：减仓后不足 1 手时直接全平
-        const fullOrder = await this.submitOrder(code, 'short', 'market', position.volume);
+        const fullOrder = await this.submitOrder(code, 'short', 'market', position.volume, undefined, 'auto');
         if (fullOrder.status === 'filled') {
           this.buyRecords = this.buyRecords.filter(r => r.code !== code);
           this.advancedStopManager.closePosition(code);
@@ -552,7 +636,7 @@ export class LiveSimulator {
         return;
       }
 
-      const order = await this.submitOrder(code, 'short', 'market', sellVolume);
+      const order = await this.submitOrder(code, 'short', 'market', sellVolume, undefined, 'auto');
       if (order.status === 'filled' && order.filledVolume >= order.volume) {
         // 只有全部成交才清 T+1 记录（Bug3 fix）
         if (sellRatio >= 1.0) {
@@ -639,7 +723,7 @@ export class LiveSimulator {
       return;
     }
 
-    const order = await this.submitOrder(code, 'long', 'market', volume);
+    const order = await this.submitOrder(code, 'long', 'market', volume, undefined, 'auto');
     if (order.status === 'filled') {
       if (!isAdd) {
         // 开仓：记录首次买入日（T+1）
@@ -663,7 +747,8 @@ export class LiveSimulator {
     direction: Direction,
     type: 'market' | 'limit',
     volume: number,
-    limitPrice?: number
+    limitPrice?: number,
+    source: OrderSource = 'auto',
   ): Promise<Order> {
     const order: Order = {
       id: this.generateOrderId(),
@@ -674,6 +759,7 @@ export class LiveSimulator {
       volume,
       filledVolume: 0,
       status: 'pending',
+      source,
       timestamp: Date.now()
     };
 
@@ -727,6 +813,7 @@ export class LiveSimulator {
     } else {
       const pnl = this.positionManager.closePosition(order.code, order.volume, currentPrice);
       this.account.totalPnL += pnl;
+      this.account.cash += order.volume * currentPrice;
       const profit = pnl >= 0 ? `+¥${pnl.toFixed(2)}` : `-¥${Math.abs(pnl).toFixed(2)}`;
       this.log('trade', `卖出 ${order.code} × ${order.volume}股 @ ¥${currentPrice.toFixed(2)} → ${profit}`);
     }
@@ -908,6 +995,10 @@ export class LiveSimulator {
         }
       }
     }
+    // 触发账户重算和持久化（价格更新后同步到 SQLite）
+    if (updated > 0) {
+      this.updateAccount();
+    }
     return updated;
   }
 
@@ -963,8 +1054,13 @@ export class LiveSimulator {
     this.account.totalAssets = this.account.cash + totalPositionValue;
     // Bug1 fix part 2: this.account.positions 是 positionManager 的引用，始终是最新的
     this.account.positions = positions;
-    // Bug5 fix: 同步到 RiskEngine，使风控规则（止损/止盈/日亏损/仓位限制）使用真实数据
+    // 成交后更新风控引擎
     this.riskEngine.updateAccount(this.account);
+    
+    // P0: 立即持久化到 SQLite
+    if (this.persistUserId) {
+      simulatorPersistence.syncCurrentToDisk(this.persistUserId).catch(e => { console.warn("sync error:", e); });
+    }
   }
 
   getAccount(): Account {
@@ -1082,6 +1178,7 @@ export class LiveSimulator {
       frozen: 0,
       totalAssets: cash,
       totalPnL: 0,
+      initialCash: cash,
       positions: []
     };
 
@@ -1123,6 +1220,8 @@ export class LiveSimulator {
   setAccountId(accountId: string): void {
     this.accountId = accountId;
   }
+
+  setPersistUserId(uid: string): void { this.persistUserId = uid; }
 
   /**
    * 实时更新风控设置（速览模式 ⏰ 风险设置面板调用，UI 改动即时生效）

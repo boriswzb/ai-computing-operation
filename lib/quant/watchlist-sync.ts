@@ -1,67 +1,90 @@
 /**
  * 盯盘数据多设备同步
- * 本地用 localStorage（离线可读），服务端用 JSON 文件（跨设备）
+ * 使用 /api/watchlist（服务端 SQLite + 用户名直接传递）
+ * 本地 localStorage 仅做离线缓存
  */
+
 const STORAGE_KEY = 'quant_watchlist';
+const USER_KEY = 'quant_user';
 
-/**
- * 从服务端加载盯盘列表，合并到本地
- */
-export async function loadWatchlist(): Promise<{ code: string; name: string }[]> {
-  // 先读本地（离线兜底）
-  const localRaw = typeof window !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null;
-  const local: { code: string; name: string }[] = localRaw ? JSON.parse(localRaw) : [];
-
-  // 尝试从服务端拉取（新设备上服务器有数据）
+async function getUserId(): Promise<string> {
+  if (typeof window === 'undefined') return '';
+  // 从 localStorage 读取
+  let user = localStorage.getItem(USER_KEY) || '';
+  if (user) return user;
+  // 自动从 API 获取（首次加载时）
   try {
-    const res = await fetch('/api/watchlist');
+    const res = await fetch('/api/simulator?action=state', { credentials: 'include' });
     const json = await res.json();
-    if (json.success && Array.isArray(json.data)) {
-      const server = json.data as { code: string; name: string }[];
-      // 合并：本地优先（可能用户在本地新增了还未同步的）
-      const merged = [...server];
-      const serverCodes = new Set(server.map(c => c.code));
-      for (const item of local) {
-        if (!serverCodes.has(item.code)) {
-          merged.push(item);
-        }
+    if (json.success && json.data && json.data.userId) {
+      user = json.data.userId;
+      if (user && user !== 'guest_anonymous') {
+        localStorage.setItem(USER_KEY, user);
+        return user;
       }
-      // 写回 localStorage
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
-      return merged;
     }
-  } catch {
-    // 网络失败时用本地数据
-  }
-
-  return local;
+  } catch {}
+  return user;
 }
 
-/**
- * 保存盯盘列表（本地 + 服务端）
- */
+export async function loadWatchlist(): Promise<{ code: string; name: string }[]> {
+  // 获取 userId
+  const userId = await getUserId();
+
+  // 从服务端加载
+  try {
+    const url = userId ? `/api/watchlist?userId=${encodeURIComponent(userId)}` : '/api/watchlist';
+    const res = await fetch(url, { credentials: 'include' });
+    const json = await res.json();
+    if (json.success && Array.isArray(json.data) && json.data.length > 0) {
+      const list: { code: string; name: string }[] = [];
+      for (const item of json.data) {
+        const code = typeof item === 'string' ? item : item?.code;
+        const name = typeof item === 'string' ? item : (item?.name || item?.code || '');
+        if (code) list.push({ code, name });
+      }
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
+      return list;
+    }
+  } catch {}
+
+  // 兜底：本地缓存
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) return JSON.parse(raw);
+  } catch {}
+  return [];
+}
+
 export async function saveWatchlist(list: { code: string; name: string }[]): Promise<void> {
-  // 写本地
   localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
-  // 写服务端（fire-and-forget，不阻塞）
+  const userId = await getUserId();
+
   try {
     await fetch('/api/watchlist', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ list }),
+      body: JSON.stringify({ list, userId: userId || undefined }),
+      credentials: 'include',
     });
-  } catch {
-    // 静默失败，下次同步会补上
-  }
-  // 盯盘即交易池：同步到自动驾驶引擎
+  } catch {}
+
+  // 同步到模拟引擎
   try {
     const codes = list.map(item => item.code);
     await fetch('/api/simulator', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'syncWatchlist', codes }),
+      body: JSON.stringify({ action: 'syncWatchlist', codes, userId: userId || undefined }),
+      credentials: 'include',
     });
-  } catch {
-    // 引擎同步失败不阻塞用户操作
-  }
+  } catch {}
+}
+
+export function setCurrentUser(username: string): void {
+  if (typeof window !== 'undefined') localStorage.setItem(USER_KEY, username);
+}
+
+export function getCurrentUser(): string {
+  return typeof window !== 'undefined' ? (localStorage.getItem(USER_KEY) || '') : '';
 }

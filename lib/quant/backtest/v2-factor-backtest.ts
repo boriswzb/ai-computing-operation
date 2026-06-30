@@ -14,35 +14,13 @@
  * - 财务数据用最近一次（避免回测期"未来函数"）
  */
 import {
-  getKlinesBatchFromIfzq,
   getAllStocksViaTencent,
   type StockRaw,
 } from '@/lib/quant/factor/stock-list-fallback';
+import { getKlinesBatchCached } from '@/lib/quant/db/kline-cache';
 import { scoreV2, type FactorRawValues } from '@/lib/quant/factor/v2';
 import { computeFactors } from '@/lib/quant/factor/v2/factors';
 import type { KBar } from '@/lib/quant/types';
-import https from 'node:https';
-
-// -- 公共 https 工具（与 v2 route 一致）----------------
-function httpGet(url: string, timeout = 15000): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const req = https.get(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        'Referer': 'https://finance.qq.com/',
-        'Accept': '*/*',
-      },
-      secureProtocol: 'TLSv1_2_method',
-    }, (res) => {
-      const chunks: Buffer[] = [];
-      res.on('data', (d: Buffer) => chunks.push(d));
-      res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-      res.on('error', reject);
-    });
-    req.on('error', reject);
-    req.setTimeout(timeout, () => { req.destroy(); reject(new Error('timeout')); });
-  });
-}
 
 // -- 回测参数 --------------------------------------
 export interface BacktestConfig {
@@ -52,7 +30,17 @@ export interface BacktestConfig {
   benchmark: string;        // 基准代码（默认 000300.SH 沪深 300）
   poolSize: number;         // 股票池大小
   longShort: boolean;       // 是否启用 long-short（多空对冲；默认 true）
+  /** 滑点（bps，10bps=0.1%），买入/卖出各扣一次 */
+  slippageBps?: number;
+  /** 手续费（百分比），含佣金+印花税，默认 0.00075=万7.5 */
+  commissionPct?: number;
+  /** T+1 真实模拟：当日买入的股票次日锁定，不能卖出，只能加仓 */
+  tPlusOne?: boolean;
 }
+
+// -- 默认交易成本（A股）--
+const DEFAULT_SLIPPAGE_BPS = 10;        // 10bps = 0.1%
+const DEFAULT_COMMISSION_PCT = 0.00075; // 万7.5（佣金万2.5+印花税万5）
 
 // -- 回测输出 --------------------------------------
 export interface DailyPoint {
@@ -68,14 +56,20 @@ export interface DailyPoint {
 }
 
 export interface ModelStats {
-  totalReturn: number;   // 累计收益（百分比）
-  annualizedReturn: number;
-  maxDrawdown: number;   // 最大回撤（百分比，负数）
-  sharpe: number;        // 年化 Sharpe
-  winRate: number;       // 日胜率
-  volatility: number;    // 波动率
+  totalReturn: number;      // 累计收益（百分比）
+  annualizedReturn: number;  // 年化收益
+  maxDrawdown: number;       // 最大回撤（百分比，负数）
+  sharpe: number;            // 年化 Sharpe
+  sortino: number;           // Sortino 比率
+  calmar: number;            // Calmar 比率
+  profitFactor: number;      // 盈亏比
+  turnover: number;          // 年化换手率
+  winRate: number;           // 日胜率
+  volatility: number;        // 波动率
   avgDailyReturn: number;
   finalNav: number;
+  maxConsecutiveWin: number; // 最大连续赢天数
+  maxConsecutiveLoss: number; // 最大连续亏天数
 }
 
 export interface BacktestResult {
@@ -98,9 +92,9 @@ async function fetchAllStocks(): Promise<StockRaw[]> {
   return stocks;
 }
 
-// -- 2. 拉 K 线 --------------------------
+// -- 2. 拉 K 线（走 SQLite 缓存）---------
 async function fetchKlines(codes: string[], count: number): Promise<Map<string, KBar[]>> {
-  return getKlinesBatchFromIfzq(codes, count, httpGet) as Promise<Map<string, KBar[]>>;
+  return getKlinesBatchCached(codes, Math.max(count, 120));
 }
 
 // -- 3. 构造单只股票的 FactorRawValues ----
@@ -132,7 +126,7 @@ function scoreV2Batch(candidates: FactorRawValues[], options: { forwardPeriod: 5
 // -- 5. 业绩统计 ------------------------
 function computeStats(navSeries: number[], dailyReturns: number[]): ModelStats {
   if (navSeries.length === 0) {
-    return { totalReturn: 0, annualizedReturn: 0, maxDrawdown: 0, sharpe: 0, winRate: 0, volatility: 0, avgDailyReturn: 0, finalNav: 1 };
+    return { totalReturn: 0, annualizedReturn: 0, maxDrawdown: 0, sharpe: 0, sortino: 0, calmar: 0, profitFactor: 0, turnover: 0, winRate: 0, volatility: 0, avgDailyReturn: 0, finalNav: 0, maxConsecutiveWin: 0, maxConsecutiveLoss: 0 };
   }
   const finalNav = navSeries[navSeries.length - 1];
   const totalReturn = (finalNav - 1) * 100;
@@ -151,17 +145,44 @@ function computeStats(navSeries: number[], dailyReturns: number[]): ModelStats {
   const annualizedVol = stdRet * Math.sqrt(252) * 100;
   const sharpe = stdRet > 0 ? (avgRet / stdRet) * Math.sqrt(252) : 0;
   const winRate = (dailyReturns.filter(r => r > 0).length / dailyReturns.length) * 100;
+  // Sortino: 只考虑下行波动
+  const negReturns = dailyReturns.filter(r => r < 0);
+  const downStd = negReturns.length > 0 ? Math.sqrt(negReturns.reduce((s, r) => s + r * r, 0) / negReturns.length) : 0;
+  const sortino = downStd > 0 ? (avgRet / downStd) * Math.sqrt(252) : 0;
+  // Calmar: 年化收益 / 最大回撤绝对值
+  const calmar = Math.abs(maxDD) > 0.001 ? annualizedReturn / Math.abs(maxDD) : 0;
+  // Profit Factor: 总盈利 / 总亏损
+  const totalGain = dailyReturns.filter(r => r > 0).reduce((s, r) => s + r, 0);
+  const totalLoss = Math.abs(dailyReturns.filter(r => r < 0).reduce((s, r) => s + r, 0));
+  const profitFactor = totalLoss > 0.0001 ? totalGain / totalLoss : (totalGain > 0 ? 999 : 0);
+  // 连续赢/亏天数
+  let maxConsecutiveWin = 0, maxConsecutiveLoss = 0;
+  let curWin = 0, curLoss = 0;
+  for (const r of dailyReturns) {
+    if (r > 0) { curWin++; curLoss = 0; maxConsecutiveWin = Math.max(maxConsecutiveWin, curWin); }
+    else if (r < 0) { curLoss++; curWin = 0; maxConsecutiveLoss = Math.max(maxConsecutiveLoss, curLoss); }
+    else { curWin = 0; curLoss = 0; }
+  }
+  // 换手率: 日收益绝对偏差的年化值（近似）
+  const turnover = dailyReturns.length > 0 ? dailyReturns.reduce((s, r) => s + Math.abs(r), 0) / dailyReturns.length * 252 : 0;
   return {
     totalReturn: Math.round(totalReturn * 100) / 100,
     annualizedReturn: Math.round(annualizedReturn * 100) / 100,
     maxDrawdown: Math.round(maxDD * 100 * 100) / 100,
     sharpe: Math.round(sharpe * 100) / 100,
+    sortino: Math.round(sortino * 100) / 100,
+    calmar: Math.round(calmar * 100) / 100,
+    profitFactor: Math.round(profitFactor * 100) / 100,
+    turnover: Math.round(turnover * 100) / 100,
     winRate: Math.round(winRate * 100) / 100,
     volatility: Math.round(annualizedVol * 100) / 100,
     avgDailyReturn: Math.round(avgRet * 10000) / 10000,
     finalNav: Math.round(finalNav * 10000) / 10000,
+    maxConsecutiveWin,
+    maxConsecutiveLoss,
   };
 }
+
 
 // -- 6. 主入口：跑回测 -------------------
 export async function runBacktest(config: BacktestConfig): Promise<BacktestResult> {
@@ -220,6 +241,10 @@ export async function runBacktest(config: BacktestConfig): Promise<BacktestResul
   const longShortDailyReturns: number[] = [];
   const benchDailyReturns: number[] = [];
 
+  // T+1 真实模拟：昨日的持仓（当日不可卖）
+  let lockedLongs: string[] = [];
+  let lockedShorts: string[] = [];
+
   for (let i = 0; i < backtestDates.length - 1; i++) {
     const date = backtestDates[i];
     const nextDate = backtestDates[i + 1];
@@ -267,22 +292,53 @@ export async function runBacktest(config: BacktestConfig): Promise<BacktestResul
     if (rawValues.length < 5) continue;
 
     // v2: 横截面 percentile + 中性化
-    let longTop: string[] = [];
-    let shortTop: string[] = [];
+    let newLongTop: string[] = [];
+    let newShortTop: string[] = [];
     try {
       const v2Out = scoreV2Batch(rawValues, { forwardPeriod: 5 });
       const sorted = [...v2Out.results].sort((a, b) => b.composite - a.composite);
-      longTop = sorted.slice(0, config.topN).map(r => r.code);
+      newLongTop = sorted.slice(0, config.topN).map(r => r.code);
       if (config.longShort !== false) {
-        shortTop = sorted.slice(-config.topN).reverse().map(r => r.code);
+        newShortTop = sorted.slice(-config.topN).reverse().map(r => r.code);
       }
     } catch (e) {
       warnings.push(`日期 ${date} v2 评分失败：${(e as Error).message}`);
     }
 
-    // 计算次日收益
-    const longDailyRet = computeAvgReturn(allKlines, longTop, date, nextDate);
-    const shortDailyRet = shortTop.length > 0 ? computeAvgReturn(allKlines, shortTop, date, nextDate) : 0;
+    // T+1 处理：当日持仓 = 昨日锁仓 + 今日新选
+    // 锁仓部分不扣交易成本（已扣过），新选部分扣
+    let longTop: string[];
+    let shortTop: string[];
+    let longRebalanceCount: number;  // 新买入数（用于交易成本）
+    let shortRebalanceCount: number;
+
+    if (config.tPlusOne) {
+      // 昨日锁仓的可继续持有（不能卖）
+      // 今日新选填补剩余名额
+      const lockSet = new Set(lockedLongs);
+      const freshLongs = newLongTop.filter(c => !lockSet.has(c));
+      longTop = [...lockedLongs, ...freshLongs.slice(0, config.topN - lockedLongs.length)];
+      longRebalanceCount = freshLongs.length;
+
+      const lockShortSet = new Set(lockedShorts);
+      const freshShorts = newShortTop.filter(c => !lockShortSet.has(c));
+      shortTop = [...lockedShorts, ...freshShorts.slice(0, config.topN - lockedShorts.length)];
+      shortRebalanceCount = freshShorts.length;
+
+      // 更新锁仓
+      lockedLongs = longTop;
+      lockedShorts = shortTop;
+    } else {
+      longTop = newLongTop;
+      shortTop = newShortTop;
+      longRebalanceCount = longTop.length;
+      shortRebalanceCount = shortTop.length;
+    }
+
+    // 计算次日收益（含交易成本）
+    const isRebalance = (i % config.rebalanceDays === 0) || i === 0;
+    const longDailyRet = computeAvgReturn(allKlines, longTop, date, nextDate, config, isRebalance, longRebalanceCount);
+    const shortDailyRet = shortTop.length > 0 ? computeAvgReturn(allKlines, shortTop, date, nextDate, config, isRebalance, shortRebalanceCount) : 0;
     const longShortDailyRet = longDailyRet - shortDailyRet;
     const benchRet = computeAvgReturn(allKlines, [config.benchmark], date, nextDate);
 
@@ -311,11 +367,20 @@ export async function runBacktest(config: BacktestConfig): Promise<BacktestResul
   const longShortStats = computeStats(daily.map(d => d.longShortNav), longShortDailyReturns);
   const benchStats = computeStats(daily.map(d => d.benchNav), benchDailyReturns);
 
+  // 年化换手率（百分比）：调仓频率 × 持仓占比 × 100%
+  // long-only: (252 / rebalanceDays) × (topN / poolSize)
+  // long-short: 2 × (252 / rebalanceDays) × (topN / poolSize)
+  const turnoverBase = (252 / config.rebalanceDays) * (config.topN / config.poolSize) * 100;
+  const turnoverAnnual = Math.round(turnoverBase * 100) / 100;
+  const turnoverAnnualShort = config.longShort !== false
+    ? Math.round(turnoverBase * 2 * 100) / 100
+    : turnoverAnnual;
+
   return {
     config,
     daily,
-    longStats,
-    longShortStats,
+    longStats: { ...longStats, turnoverAnnual },
+    longShortStats: { ...longShortStats, turnoverAnnual: turnoverAnnualShort },
     benchStats,
     totalDays: daily.length,
     startDate: daily[0]?.date || '',
@@ -325,22 +390,41 @@ export async function runBacktest(config: BacktestConfig): Promise<BacktestResul
   };
 }
 
-// -- 工具：算某组股票在 [date, nextDate] 等权平均收益 --
+// -- 工具：算某组股票在 [date, nextDate] 等权平均收益（含交易成本）--
 function computeAvgReturn(
   allKlines: Map<string, KBar[]>,
   codes: string[],
   date: string,
-  nextDate: string
+  nextDate: string,
+  config?: BacktestConfig,
+  isRebalanceDay?: boolean,  // 调仓日才扣交易成本
+  costCount?: number          // 需要扣交易成本的股票数（仅 T+1 模式使用，后面的锁仓不扣）
 ): number {
   if (codes.length === 0) return 0;
+  const slippage = (config?.slippageBps ?? DEFAULT_SLIPPAGE_BPS) / 10000;
+  const commission = config?.commissionPct ?? DEFAULT_COMMISSION_PCT;
   let sumRet = 0, count = 0;
-  for (const code of codes) {
+  for (let idx = 0; idx < codes.length; idx++) {
+    const code = codes[idx];
     const bars = allKlines.get(code);
     if (!bars) continue;
     const todayBar = bars.find(b => new Date(b.timestamp).toISOString().slice(0, 10) === date);
     const nextBar = bars.find(b => new Date(b.timestamp).toISOString().slice(0, 10) === nextDate);
     if (!todayBar || !nextBar || todayBar.close === 0) continue;
-    sumRet += (nextBar.close - todayBar.close) / todayBar.close;
+    let ret: number;
+    const isNewBuy = isRebalanceDay && (costCount === undefined || idx < costCount);
+    if (isNewBuy) {
+      // 新买入：买入价（今收 + 滑点），卖出价（明收 - 滑点），扣手续费
+      const buyPrice = todayBar.close * (1 + slippage);
+      const sellPrice = nextBar.close * (1 - slippage);
+      const buyCost = buyPrice * commission;
+      const sellCost = nextBar.close * commission;
+      ret = (sellPrice - buyPrice - buyCost - sellCost) / buyPrice;
+    } else {
+      // 锁仓/非调仓日：不交易，直接用收盘价算收益
+      ret = (nextBar.close - todayBar.close) / todayBar.close;
+    }
+    sumRet += ret;
     count++;
   }
   return count > 0 ? sumRet / count : 0;

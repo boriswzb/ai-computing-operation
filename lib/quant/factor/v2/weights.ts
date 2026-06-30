@@ -26,15 +26,17 @@ import { recordFactorIC, type FactorWeight } from '@/lib/quant/factor/weight-cac
  * 8 大类因子（v2 核心评分维度）+ wqAlpha
  * 总和 100
  */
+// P0-3: 基本面权重提至 45%（V3 原 32%）— valuation 25% + quality 20%
+// A 股长期实证：低PE+高ROE+低负债组合年化超额 3-5%
 export const V2_DEFAULT_WEIGHTS: Record<string, number> = {
-  valuation: 18,    // Barra Value (PE/PB/PS)
-  quality: 14,      // Barra Quality (ROE/Margin/Debt)
-  momentum: 12,     // Barra Momentum (20d return)
+  valuation: 25,    // Barra Value (PE/PB/PS) — ↑ from 18
+  quality: 20,      // Barra Quality (ROE/Margin/Debt/Dividend) — ↑ from 14
+  momentum: 10,     // Barra Momentum (20d return)
   reversal: 10,     // WorldQuant Alpha14 (RSI reversal)
-  moneyFlow: 12,    // 真实主力净流入
-  technical: 12,    // MACD/KDJ/BOLL/ADX
-  turnover: 7,      // 换手率活跃度
-  wqAlpha: 15,      // 10 个 WorldQuant 101 alpha
+  moneyFlow: 10,    // 真实主力净流入
+  technical: 8,     // MACD/KDJ/BOLL/ADX
+  turnover: 5,      // 换手率活跃度
+  wqAlpha: 12,      // 10 个 WorldQuant 101 alpha — shifted from 15
 };
 
 /**
@@ -165,6 +167,133 @@ export interface DegradationStatus {
 
 const DEGRADED_MULTIPLIER = 0.3;
 
+// -- IC 衰减监测（v3.1 2026-06-24）----------------------
+/**
+ * IC 衰减状态
+ * - active:   IC 稳定，保持权重
+ * - decaying: IC 出现衰减趋势，适度降权（×0.7）
+ * - decayed:  IC 显著衰减，大幅降权（×0.3）
+ */
+export type IcDecayStatus = 'active' | 'decaying' | 'decayed';
+
+/**
+ * 单因子 IC 衰减分析结果
+ */
+export interface IcDecayResult {
+  factorName: string;
+  status: IcDecayStatus;
+  recentMean: number;   // 最近 RECENT_WINDOW 天的 IC 均值
+  priorMean: number;    // 之前 PRIOR_WINDOW 天的 IC 均值
+  ratio: number;        // |recentMean| / |priorMean|（若 priorMean=0 则=1）
+  threshold: number;    // 衰减阈值
+}
+
+const IC_DECAY_CONFIG = {
+  /** 最近窗口（交易日） */
+  RECENT_WINDOW: 20,
+  /** 之前窗口（交易日） */
+  PRIOR_WINDOW: 20,
+  /** 判定为 decayed 的阈值：|recentMean| < |priorMean| × DECAYED_THRESHOLD */
+  DECAYED_THRESHOLD: 0.7,
+  /** 最少需要的样本数（< 此值一律标 active） */
+  MIN_SAMPLES: 20,
+};
+
+/** decayed 权重乘数 */
+const DECAYED_WEIGHT_MULTIPLIER_IC = 0.3;
+/** decaying 权重乘数 */
+const DECAYING_WEIGHT_MULTIPLIER = 0.7;
+
+/**
+ * getIcDecay — 因子 IC 衰减监测
+ *
+ * 对每个因子，比较最近 RECENT_WINDOW 天 IC 均值与之前 PRIOR_WINDOW 天 IC 均值，
+ * 按比率判定衰减状态。
+ *
+ * @param icHistory  各因子 IC 历史序列 { factorName: number[] }
+ * @returns          各因子衰减分析结果 { factorName: IcDecayResult }
+ */
+export function getIcDecay(
+  icHistory: Record<string, number[]>,
+): Record<string, IcDecayResult> {
+  const results: Record<string, IcDecayResult> = {};
+  const { RECENT_WINDOW, PRIOR_WINDOW, DECAYED_THRESHOLD, MIN_SAMPLES } = IC_DECAY_CONFIG;
+
+  for (const [factorName, icSeq] of Object.entries(icHistory)) {
+    const totalNeeded = RECENT_WINDOW + PRIOR_WINDOW;
+
+    if (icSeq.length < MIN_SAMPLES || icSeq.length < totalNeeded) {
+      // 数据不足，标记为 active
+      results[factorName] = {
+        factorName,
+        status: 'active',
+        recentMean: 0,
+        priorMean: 0,
+        ratio: 1,
+        threshold: DECAYED_THRESHOLD,
+      };
+      continue;
+    }
+
+    // 取最近 RECENT_WINDOW 条和之前的 PRIOR_WINDOW 条
+    const recent = icSeq.slice(-RECENT_WINDOW);
+    const prior = icSeq.slice(-totalNeeded, -RECENT_WINDOW);
+
+    const recentMean = recent.reduce((a, b) => a + b, 0) / recent.length;
+    const priorMean = prior.reduce((a, b) => a + b, 0) / prior.length;
+
+    // 用绝对值比较，同时捕获正因子衰减和负因子衰减
+    const absPrior = Math.abs(priorMean);
+    // 保护：priorMean=0 时 ratio=1，视为无衰减
+    const ratio = absPrior > 0.0001 ? Math.abs(recentMean) / absPrior : 1;
+
+    let status: IcDecayStatus;
+    if (ratio < DECAYED_THRESHOLD) {
+      status = 'decayed';
+    } else if (ratio < 1.0) {
+      status = 'decaying';
+    } else {
+      status = 'active';
+    }
+
+    results[factorName] = {
+      factorName,
+      status,
+      recentMean: Math.round(recentMean * 10000) / 10000,
+      priorMean: Math.round(priorMean * 10000) / 10000,
+      ratio: Math.round(ratio * 10000) / 10000,
+      threshold: DECAYED_THRESHOLD,
+    };
+  }
+
+  return results;
+}
+
+/**
+ * decayWeights — 根据 IC 衰减状态自动降权
+ *
+ * @param weights      原始权重 { factorName: number }
+ * @param decayResults 衰减分析结果 { factorName: IcDecayResult }
+ * @returns            降权后的权重（保留原始未出现在 decayResults 中的因子）
+ */
+export function decayWeights(
+  weights: Record<string, number>,
+  decayResults: Record<string, IcDecayResult>,
+): Record<string, number> {
+  const result: Record<string, number> = {};
+  for (const [name, w] of Object.entries(weights)) {
+    const status = decayResults[name]?.status;
+    if (status === 'decayed') {
+      result[name] = Math.round(w * DECAYED_WEIGHT_MULTIPLIER_IC * 10) / 10;
+    } else if (status === 'decaying') {
+      result[name] = Math.round(w * DECAYING_WEIGHT_MULTIPLIER * 10) / 10;
+    } else {
+      result[name] = w;
+    }
+  }
+  return result;
+}
+
 export function checkDegradation(
   factorName: string,
   icHistory: number[]
@@ -224,7 +353,12 @@ export function deriveWeightsFromIC(
 
 // -- 主入口：计算并缓存 v2 权重 ---------------------
 /**
- * 整合 IC 推导 + 失效检测 + 缓存写入
+ * 整合 IC 推导 + 失效检测 + IC 衰减监测 + 缓存写入
+ *
+ * v3.1（2026-06-24）新增 IC 衰减监测：
+ *   - 比较最近 20 天 vs 之前 20 天的 IC 均值绝对值
+ *   - ratio < 0.7 → decayed（×0.3），ratio < 1.0 → decaying（×0.7）
+ *   - 返回新增 decayStatus 和 decayReport 字段（向后兼容）
  */
 export async function computeAndCacheV2Weights(
   factorICs: Record<string, { ic: number; ir: number; n?: number }>,
@@ -235,32 +369,56 @@ export async function computeAndCacheV2Weights(
   weights: Record<string, number>;
   degradationReport: { factorName: string; reason: string; consecutiveNegIC: number }[];
   source: 'ic' | 'default';
+  /** v3.1: IC 衰减状态（每个因子的衰减分析） */
+  decayStatus?: Record<string, IcDecayResult>;
+  /** v3.1: IC 衰减报告 */
+  decayReport?: { factorName: string; status: IcDecayStatus; ratio: number; reason: string }[];
 }> {
   const degradationReport: { factorName: string; reason: string; consecutiveNegIC: number }[] = [];
+  const decayReport: { factorName: string; status: IcDecayStatus; ratio: number; reason: string }[] = [];
 
   // 1. 基础权重（IC 派生）
   const baseWeights = deriveWeightsFromIC(factorICs);
   const source: 'ic' | 'default' = Object.keys(factorICs).length >= 3 ? 'ic' : 'default';
 
-  // 2. 失效检测
-  const finalWeights: Record<string, number> = {};
+  // 2. 失效检测（连续负 IC）
+  let weightsAfterDegradation: Record<string, number> = {};
   for (const [name, w] of Object.entries(baseWeights)) {
     const hist = icHistories[name] || [];
     const status = checkDegradation(name, hist);
     if (status.degraded) {
-      finalWeights[name] = Math.round(w * DEGRADED_MULTIPLIER * 10) / 10;
+      weightsAfterDegradation[name] = Math.round(w * DEGRADED_MULTIPLIER * 10) / 10;
       degradationReport.push({
         factorName: name,
         consecutiveNegIC: status.consecutiveNegIC,
         reason: `⚠️ ${name} 连续 ${status.consecutiveNegIC} 次 IC<0，权重自动降为 30%`,
       });
     } else {
-      finalWeights[name] = w;
+      weightsAfterDegradation[name] = w;
     }
   }
 
-  // 3. 写入项目内 weight-cache（兼容现有架构）
-  const factorWeights: FactorWeight[] = Object.entries(finalWeights).map(([name, w]) => ({
+  // 3. IC 衰减监测（v3.1）
+  const decayStatus = getIcDecay(icHistories);
+  const weightsAfterDecay = decayWeights(weightsAfterDegradation, decayStatus);
+
+  // 记录衰减报告
+  for (const [name, result] of Object.entries(decayStatus)) {
+    if (result.status !== 'active') {
+      const reason = result.status === 'decayed'
+        ? `⚠️ ${name} IC 显著衰减（ratio=${result.ratio}），权重 ×0.3`
+        : `📉 ${name} IC 出现衰减趋势（ratio=${result.ratio}），权重 ×0.7`;
+      decayReport.push({
+        factorName: name,
+        status: result.status,
+        ratio: result.ratio,
+        reason,
+      });
+    }
+  }
+
+  // 4. 写入项目内 weight-cache（兼容现有架构）
+  const factorWeights: FactorWeight[] = Object.entries(weightsAfterDecay).map(([name, w]) => ({
     factorName: name,
     ir: factorICs[name]?.ir ?? 0,
     icMean: factorICs[name]?.ic ?? 0,
@@ -276,7 +434,13 @@ export async function computeAndCacheV2Weights(
     // 不影响主流程
   }
 
-  return { weights: finalWeights, degradationReport, source };
+  return {
+    weights: weightsAfterDecay,
+    degradationReport,
+    source,
+    decayStatus,
+    decayReport: decayReport.length > 0 ? decayReport : undefined,
+  };
 }
 
 // -- IC 衰减分析（v3.0.1 2026-06-15）-----------------------

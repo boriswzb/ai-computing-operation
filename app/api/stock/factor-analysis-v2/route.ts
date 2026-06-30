@@ -33,6 +33,27 @@ import {
   optimizePortfolio,
   type V2ScoreOptions,
 } from '@/lib/quant/factor/v2';
+import { getIndustry } from '@/lib/quant/industry-map';
+
+// 种子化 shuffle（基于日期 → 同一天结果一致 + 可复现）
+const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+const seedHash = [...today].reduce((s, c) => (s * 31 + c.charCodeAt(0)) >>> 0, 0);
+function seededShuffle<T>(arr: T[]): T[] {
+  // mulberry32 PRNG
+  let s = seedHash || 1;
+  const rand = () => {
+    s |= 0; s = s + 0x6D2B79F5 | 0;
+    let t = Math.imul(s ^ s >>> 15, 1 | s);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+  const out = [...arr];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
 
 // -- HTTP 工具（同 v1） -----------------------------
 function httpGetRaw(url: string, timeout = 15000): Promise<Buffer> {
@@ -199,26 +220,7 @@ async function getAllStocks(): Promise<StockRaw[]> {
   const sinaUrl = (node: string, sort: string, asc: number, page: number) =>
     `https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData?page=${page}&num=${pageSize}&sort=${sort}&asc=${asc}&node=${node}&symbol=&_s_r_a=page`;
 
-  // -- 种子化 shuffle（基于日期 → 同一天结果一致 + 可复现）--
-  const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-  const seedHash = [...today].reduce((s, c) => (s * 31 + c.charCodeAt(0)) >>> 0, 0);
-  const seededShuffle = <T>(arr: T[]): T[] => {
-    // mulberry32 PRNG
-    let s = seedHash || 1;
-    const rand = () => {
-      s |= 0; s = s + 0x6D2B79F5 | 0;
-      let t = Math.imul(s ^ s >>> 15, 1 | s);
-      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
-      return ((t ^ t >>> 14) >>> 0) / 4294967296;
-    };
-    const out = [...arr];
-    for (let i = out.length - 1; i > 0; i--) {
-      const j = Math.floor(rand() * (i + 1));
-      [out[i], out[j]] = [out[j], out[i]];
-    }
-    return out;
-  };
-
+  // 取全市场数据
   const fetchNode = async (node: string) => {
     for (let page = 1; page <= pages; page++) {
       try {
@@ -253,12 +255,11 @@ async function getAllStocks(): Promise<StockRaw[]> {
     }
   };
 
-  // 并发拉 sh_a + sz_a（不再先后串行，省一半时间）
+  // 并发拉 sh_a + sz_a
   await Promise.all([fetchNode('sh_a'), fetchNode('sz_a')]);
 
-  // -- 关键：shuffle 候选池打破"涨幅榜"幸存者偏差 --
-  // 每天 shuffle 一次（同一天同结果），结果可复现
-  const shuffled = seededShuffle(allStocks);
+  // 全部 5200+ 股票摊到一个 list，再用日期种子 shuffle
+  let shuffled = seededShuffle(allStocks);
   console.log(`[V2-Stocks] fetched ${allStocks.length} stocks, shuffled (seed=today=${today})`);
 
   // Fallback：sina 拿不到时（HTML 拦截/IP 黑名单），用腾讯 qt.gtimg 拉精简种子列表
@@ -547,6 +548,9 @@ export async function GET(request: NextRequest) {
   const noCache = searchParams.get('nocache') === '1';
   const icHistory = searchParams.get('icHistory') || '0';  // '0' 简易 / '1' 严谨（用已实现收益）
   const longMomentum = searchParams.get('longMomentum') === '1';  // v2.1.1：长动量开关
+  // 行业偏好：preferredIndustry=行业名（多个行业用逗号分隔），preferredRatio=该行业在候选池中的占比（0-100，默认0=关闭）
+  const preferredIndustry = searchParams.get('preferredIndustry') || '';
+  const preferredRatio = Math.min(100, Math.max(0, parseInt(searchParams.get('preferredRatio') || '0', 10)));
 
   // 缓存命中（nocache=1 强制重跑；空结果（results=[]）永远不缓存，避免污染 5 分钟窗口）
   const cacheKey = getResultCacheKey({ action, limit, forwardPeriod, filterFlags, weightMode, icHistory, poolSize: effectivePoolSize });
@@ -582,7 +586,33 @@ export async function GET(request: NextRequest) {
     // 3. 批量拉 K 线（用 limit 控制规模，避免 dev server OOM）
     // 修复：原 500 只 × 200 根 = 100,000 根 KBar 在 V8 默认 4GB 堆下会 OOM
     // 限制为 limit*3 只（前端 limit=80 → 240 只），count 降为 100
-    const targetCodes = codes.slice(0, effectivePoolSize);
+    const targetCodes = preferredRatio > 0 && preferredIndustry
+      ? (() => {
+          // 行业偏好：从全池中按比例提取指定行业的股票
+          const prefs = preferredIndustry.split(',').map(s => s.trim()).filter(Boolean);
+          const techSet = new Set(prefs);
+          // 按行业分组
+          const preferred: string[] = [];
+          const other: string[] = [];
+          for (const c of codes) {
+            const ind = getIndustry(c);
+            if (techSet.has(ind)) preferred.push(c);
+            else other.push(c);
+          }
+          // 分别 shuffle（保持每天可复现）
+          const shufPref = seededShuffle(preferred);
+          const shufOther = seededShuffle(other);
+          // 按比例分配
+          const prefCount = Math.round(effectivePoolSize * preferredRatio / 100);
+          const otherCount = effectivePoolSize - prefCount;
+          const pool = [
+            ...shufPref.slice(0, Math.min(prefCount, shufPref.length)),
+            ...shufOther.slice(0, Math.min(otherCount, shufOther.length)),
+          ];
+          console.log(`[V2] 行业偏好: ${preferredIndustry}(${preferredRatio}%), 候选池 ${pool.length} 只（偏好行业 ${Math.min(prefCount, shufPref.length)} 只, 其他 ${pool.length - Math.min(prefCount, shufPref.length)} 只）`);
+          return seededShuffle(pool);  // 再混洗一次让顺序不偏
+        })()
+      : codes.slice(0, effectivePoolSize);
     // K线根数按池规模缩放：240池=100根，500池=60根，1000池=40根（避免OOM）
     const klineCount = effectivePoolSize <= 300 ? 100 : effectivePoolSize <= 500 ? 60 : 40;
     const klines = await getKlinesBatch(targetCodes, klineCount);

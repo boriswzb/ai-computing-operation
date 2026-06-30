@@ -1,11 +1,12 @@
 /**
  * 策略管理 Store
  * 状态存储于 Dexie (IndexedDB)，刷新不丢失
- * 策略配置 + 回测结果完整生命周期管理
+ * 每次写入同时同步到服务端 SQLite（通过 /api/user-data）
  */
 
 import { create } from 'zustand';
 import { nanoid } from 'nanoid';
+import { syncStrategies } from '@/lib/quant/sync/user-data-sync';
 import { db } from '../db/database';
 import type { DbStrategy, EnsembleModeDb } from '../db/schema';
 import type { BacktestResultV2 } from '../types';
@@ -18,18 +19,16 @@ type StrategyId = 'macd' | 'kdj' | 'ma' | 'bollinger' | 'rsi';
 export interface StrategyItem {
   id: string;
   name: string;
-  type: StrategyId;         // 'macd' | 'kdj' | 'ma' | 'bollinger' | 'rsi'
+  type: StrategyId;
   desc: string;
   status: 'running' | 'stopped' | 'untested';
-  params: Record<string, string>; // UI参数（字符串，用于配置面板）
+  params: Record<string, string>;
   enabled: boolean;
   tags: string[];
-  // 回测结果（保存在 strategies 表的 extra 字段）
   cumulativeReturn?: number;
   winRate?: number;
   totalTrades?: number;
   backtestResult?: BacktestResultV2;
-  // 绑定的股票
   boundStocks: string[];
   createdAt: number;
   updatedAt: number;
@@ -39,11 +38,11 @@ export interface EnsembleItem {
   id: string;
   name: string;
   type: 'ensemble';
-  ensembleMode: EnsembleModeDb; // 'voting' | 'filter' | 'weighted' | 'dynamic'
+  ensembleMode: EnsembleModeDb;
   desc: string;
   status: 'running' | 'stopped' | 'untested';
   enabled: boolean;
-  subStrategies: string[];     // 子策略ID列表
+  subStrategies: string[];
   weights?: number[];
   backtestResult?: BacktestResultV2;
   boundStocks: string[];
@@ -52,19 +51,13 @@ export interface EnsembleItem {
 }
 
 interface StrategyStore {
-  // 状态
   strategies: StrategyItem[];
   ensembles: EnsembleItem[];
   isLoaded: boolean;
-  currentUserId: string | null; // 当前登录用户 ID
+  currentUserId: string | null;
 
-  // 加载（从 Dexie 读入内存，按 userId 隔离）
   loadFromDb: (userId: string) => Promise<void>;
-
-  // 设置当前用户（切换用户时调用）
   setCurrentUser: (userId: string) => void;
-
-  // 清空状态（登出时调用）
   clearState: () => void;
 
   // 单策略 CRUD
@@ -79,11 +72,11 @@ interface StrategyStore {
   updateEnsemble: (id: string, updates: Partial<Omit<EnsembleItem, 'id' | 'createdAt'>>) => Promise<void>;
   removeEnsemble: (id: string) => Promise<void>;
 
-  // 股票绑定管理
+  // 股票绑定
   bindStocks: (id: string, codes: string[]) => Promise<void>;
   unbindStock: (id: string, code: string) => Promise<void>;
 
-  // 同步运行状态
+  // 运行状态
   setRunningStatus: (id: string, status: 'running' | 'stopped' | 'untested') => Promise<void>;
 }
 
@@ -135,6 +128,43 @@ const STRATEGY_DEFS: Record<StrategyId, { name: string; desc: string; params: { 
   },
 };
 
+// ==================== 服务端同步辅助 ====================
+
+function _syncToServer(userId: string, strategies: StrategyItem[], ensembles: EnsembleItem[]) {
+  if (!userId) return;
+  const items: Record<string, any>[] = [];
+  for (const s of strategies) {
+    items.push({
+      id: s.id, user_id: userId,
+      name: s.name, type: 'single',
+      strategy_type: s.type,
+      params: JSON.stringify(s.params),
+      description: s.desc,
+      enabled: s.enabled ? 1 : 0,
+      tags: JSON.stringify(s.tags),
+      created_at: Math.floor(s.createdAt / 1000),
+      updated_at: Math.floor(s.updatedAt / 1000),
+    });
+  }
+  for (const e of ensembles) {
+    items.push({
+      id: e.id, user_id: userId,
+      name: e.name, type: 'ensemble',
+      ensemble_mode: e.ensembleMode,
+      sub_strategies: JSON.stringify(e.subStrategies),
+      weights: JSON.stringify(e.weights),
+      description: e.desc,
+      enabled: e.enabled ? 1 : 0,
+      tags: '[]',
+      created_at: Math.floor(e.createdAt / 1000),
+      updated_at: Math.floor(e.updatedAt / 1000),
+    });
+  }
+  syncStrategies(userId, items);
+}
+
+// ==================== 实现 ====================
+
 export const useStrategyStore = create<StrategyStore>((set, get) => ({
   strategies: [],
   ensembles: [],
@@ -155,7 +185,6 @@ export const useStrategyStore = create<StrategyStore>((set, get) => ({
 
   loadFromDb: async (userId) => {
     set({ currentUserId: userId });
-    // 按 userId 过滤，只加载当前用户的策略
     const all = await db.strategies!.where('userId').equals(userId).toArray();
     const strategies: StrategyItem[] = [];
     const ensembles: EnsembleItem[] = [];
@@ -222,14 +251,13 @@ export const useStrategyStore = create<StrategyStore>((set, get) => ({
     set(state => ({
       strategies: [...state.strategies, { ...item, id, createdAt: now, updatedAt: now }],
     }));
+    _syncToServer(userId, get().strategies, get().ensembles);
     return id;
   },
 
   updateStrategy: async (id, updates) => {
     const now = Date.now();
-    const row: Partial<DbStrategy> = {
-      updatedAt: now,
-    };
+    const row: Partial<DbStrategy> = { updatedAt: now };
     if (updates.name !== undefined) row.name = updates.name;
     if (updates.desc !== undefined) row.description = updates.desc;
     if (updates.enabled !== undefined) row.enabled = updates.enabled;
@@ -242,15 +270,16 @@ export const useStrategyStore = create<StrategyStore>((set, get) => ({
         s.id === id ? { ...s, ...updates, updatedAt: now } : s
       ),
     }));
+    _syncToServer(get().currentUserId || '', get().strategies, get().ensembles);
   },
 
   removeStrategy: async (id) => {
-    // loadFromDb 已按 userId 过滤，store 里的数据必然属于当前用户
     await db.strategies!.delete(id);
     await db.strategyBindings!.where('strategyId').equals(id).delete();
     set(state => ({
       strategies: state.strategies.filter(s => s.id !== id),
     }));
+    _syncToServer(get().currentUserId || '', get().strategies, get().ensembles);
   },
 
   toggleStrategy: async (id) => {
@@ -263,13 +292,12 @@ export const useStrategyStore = create<StrategyStore>((set, get) => ({
         s.id === id ? { ...s, enabled, status: enabled ? 'running' : 'stopped', updatedAt: Date.now() } : s
       ),
     }));
+    _syncToServer(get().currentUserId || '', get().strategies, get().ensembles);
   },
 
   updateBacktestResult: async (id, result, stockCode) => {
-    // 找到匹配的策略（按 type 匹配）
     const item = get().strategies.find(s => s.id === id || s.type === (stockCode ? undefined : undefined));
     if (!item) {
-      // 找不到匹配的策略，自动创建一个
       const newId = await get().addStrategy({
         name: result.config.strategy.name || '新策略',
         type: result.config.strategy.params?.indicator as StrategyId || 'macd',
@@ -280,10 +308,7 @@ export const useStrategyStore = create<StrategyStore>((set, get) => ({
         tags: [],
         boundStocks: [stockCode],
       });
-      // 再更新回测结果
-      await db.strategies!.update(newId, {
-        updatedAt: Date.now(),
-      });
+      await db.strategies!.update(newId, { updatedAt: Date.now() });
       set(state => ({
         strategies: state.strategies.map(s =>
           s.id === newId
@@ -293,24 +318,15 @@ export const useStrategyStore = create<StrategyStore>((set, get) => ({
       }));
       return;
     }
-    // 更新已有策略
     await db.strategies!.update(item.id, { updatedAt: Date.now() });
     set(state => ({
       strategies: state.strategies.map(s =>
         s.id === item.id
-          ? {
-              ...s,
-              cumulativeReturn: result.totalReturn,
-              winRate: result.winRate,
-              totalTrades: result.totalTrades,
-              backtestResult: result,
-              status: 'stopped',
-              boundStocks: s.boundStocks.includes(stockCode) ? s.boundStocks : [...s.boundStocks, stockCode],
-              updatedAt: Date.now(),
-            }
+          ? { ...s, cumulativeReturn: result.totalReturn, winRate: result.winRate, totalTrades: result.totalTrades, backtestResult: result, status: 'stopped', boundStocks: s.boundStocks.includes(stockCode) ? s.boundStocks : [...s.boundStocks, stockCode] }
           : s
       ),
     }));
+    _syncToServer(get().currentUserId || '', get().strategies, get().ensembles);
   },
 
   // -- 组合策略 ----------------------------------
@@ -321,23 +337,21 @@ export const useStrategyStore = create<StrategyStore>((set, get) => ({
     const id = nanoid();
     const now = Date.now();
     const row: DbStrategy = {
-      id,
-      userId,
-      name: item.name,
-      description: item.desc,
+      id, userId,
+      name: item.name, description: item.desc,
       type: 'ensemble',
       ensembleMode: item.ensembleMode,
       subStrategies: item.subStrategies,
       weights: item.weights,
       enabled: item.enabled,
       tags: [],
-      createdAt: now,
-      updatedAt: now,
+      createdAt: now, updatedAt: now,
     };
     await db.strategies!.add(row);
     set(state => ({
       ensembles: [...state.ensembles, { ...item, id, createdAt: now, updatedAt: now }],
     }));
+    _syncToServer(get().currentUserId || '', get().strategies, get().ensembles);
     return id;
   },
 
@@ -356,6 +370,7 @@ export const useStrategyStore = create<StrategyStore>((set, get) => ({
         e.id === id ? { ...e, ...updates, updatedAt: now } : e
       ),
     }));
+    _syncToServer(get().currentUserId || '', get().strategies, get().ensembles);
   },
 
   removeEnsemble: async (id) => {
@@ -363,6 +378,7 @@ export const useStrategyStore = create<StrategyStore>((set, get) => ({
     set(state => ({
       ensembles: state.ensembles.filter(e => e.id !== id),
     }));
+    _syncToServer(get().currentUserId || '', get().strategies, get().ensembles);
   },
 
   // -- 股票绑定 ----------------------------------
@@ -375,7 +391,6 @@ export const useStrategyStore = create<StrategyStore>((set, get) => ({
           : s
       ),
     }));
-    // 注意：股票绑定信息目前存在内存中，后续可迁移到单独的 binding 表
   },
 
   unbindStock: async (id, code) => {

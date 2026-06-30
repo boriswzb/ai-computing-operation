@@ -71,6 +71,7 @@ interface PositionRowPos {
   volume: number;
   avgCost: number;
   currentPrice: number;
+  marketValue: number;
   unrealizedPnL: number;
   unrealizedPnLPct: number;
 }
@@ -79,10 +80,12 @@ function PositionRow({
   pos,
   acting,
   onOrder,
+  onShowDetail,
 }: {
   pos: PositionRowPos;
   acting: boolean;
   onOrder: (code: string, direction: 'long' | 'short', volume: number) => Promise<void>;
+  onShowDetail?: (stock: { code: string; name?: string }) => void;
 }) {
   // 单行持仓的可调股数（A 股 100 整数倍，默认 100）
   const [vol, setVol] = useState<number>(100);
@@ -112,109 +115,74 @@ function PositionRow({
   const sellExceedsHolding = vol > pos.volume;
 
   return (
-    <div className={`bg-slate-950/40 border rounded-lg p-2.5 transition-all ${
+    <div className={`bg-slate-950/40 border rounded-lg p-2 transition-all ${
       acting ? 'border-cyan-700/60 bg-cyan-950/20' : 'border-slate-800/60'
     }`}>
-      {/* 上排：股票信息 + sparkline + 实时价/盈亏 */}
-      <div className="flex items-center justify-between text-sm">
-        <div className="flex-1 min-w-0">
-          <div className="text-white font-medium truncate">{pos.name || pos.code}</div>
-          <div className="text-xs text-slate-500">{pos.code} · {pos.volume} 股 · 成本 {fmtPrice(pos.avgCost)}</div>
+      {/* 一行：股票信息 + 数据 + 买卖操作 */}
+      <div className="flex items-center gap-2 text-[10px]">
+        {/* 左侧：名称 + 代码 */}
+        <div className="min-w-0 w-[15%]">
+          <div className="text-white font-medium text-xs truncate cursor-pointer hover:text-cyan-300 transition-colors"
+            onClick={() => onShowDetail?.({ code: pos.code, name: pos.name })}
+            title="点击查看详情">{pos.name || pos.code}</div>
+          <div className="text-[9px] text-slate-500 truncate">{pos.code}</div>
         </div>
-        <div className="w-20 mx-2 shrink-0">
-          <MiniSparkline code={pos.code} />
-        </div>
-        <div className="text-right shrink-0">
-          <div className="text-white font-semibold">{fmtPrice(pos.currentPrice)}</div>
-          <div className={`text-xs font-bold flex items-center gap-1 justify-end ${pos.unrealizedPnL >= 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
-            <span>{pos.unrealizedPnL >= 0 ? '↑' : '↓'}</span>
-            <span>{fmtMoney(Math.abs(pos.unrealizedPnL))}</span>
-            <span className="text-[10px] opacity-80">({pos.unrealizedPnLPct >= 0 ? '+' : ''}{pos.unrealizedPnLPct.toFixed(2)}%)</span>
+        {/* 中间：数据列 */}
+        <div className="flex items-center gap-2 font-mono shrink-0">
+          <div className="text-right min-w-[32px]">
+            <div className="text-[8px] text-slate-500">持股</div>
+            <div className="text-white text-[10px]">{pos.volume}</div>
+          </div>
+          <div className="text-right min-w-[44px]">
+            <div className="text-[8px] text-slate-500">成本</div>
+            <div className="text-slate-300 text-[10px]">¥{pos.avgCost.toFixed(2)}</div>
+          </div>
+          <div className="text-right min-w-[44px]">
+            <div className="text-[8px] text-slate-500">现价</div>
+            <div className="text-white text-[10px]">¥{pos.currentPrice.toFixed(2)}</div>
+          </div>
+          <div className="text-right min-w-[52px]">
+            <div className="text-[8px] text-slate-500">市值</div>
+            <div className="text-slate-300 text-[10px]">¥{(pos.marketValue || pos.volume * pos.currentPrice).toLocaleString()}</div>
+          </div>
+          <div className="text-right min-w-[60px]">
+            <div className="text-[8px] text-slate-500">盈亏</div>
+            <div className={`text-[10px] font-bold ${pos.unrealizedPnL >= 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+              {pos.unrealizedPnL >= 0 ? '+' : ''}{fmtMoney(Math.abs(pos.unrealizedPnL))}
+              <span className="text-[8px] opacity-70 ml-0.5">({pos.unrealizedPnLPct >= 0 ? '+' : ''}{pos.unrealizedPnLPct.toFixed(1)}%)</span>
+            </div>
           </div>
         </div>
-      </div>
-
-      {/* 下排：股数步进器 + 买入/卖出/清仓 */}
-      <div className="flex items-center gap-2 mt-2 pt-2 border-t border-slate-800/40">
-        {/* 步进器 */}
-        <div className="flex items-center bg-slate-900 border border-slate-700/60 rounded overflow-hidden h-6">
-          <button
-            onClick={decVol}
-            disabled={acting || vol <= 100}
-            className="w-7 h-6 text-slate-300 hover:bg-slate-700 disabled:opacity-30 disabled:cursor-not-allowed text-sm leading-none"
-            title="减少 100 股"
-            type="button"
-          >
-            −
+        {/* 右侧：股数步进器 + 买卖 */}
+        <div className="flex items-center gap-1 ml-auto shrink-0">
+          <div className="flex items-center bg-slate-900 border border-slate-700/60 rounded overflow-hidden h-5">
+            <button onClick={decVol} disabled={acting || vol <= 100}
+              className="w-5 h-5 text-slate-300 hover:bg-slate-700 disabled:opacity-30 text-xs leading-none" type="button">−</button>
+            <input type="number" value={vol}
+              onChange={e => {
+                const n = parseInt(e.target.value || '0', 10);
+                if (isNaN(n)) { setVol(100); return; }
+                setVol(Math.max(100, Math.min(99_900, Math.ceil(n / 100) * 100)));
+              }}
+              disabled={acting}
+              className="w-10 h-5 text-center text-[10px] bg-transparent text-slate-200 border-x border-slate-700/60 focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none"
+            />
+            <button onClick={incVol} disabled={acting || vol >= 99_900}
+              className="w-5 h-5 text-slate-300 hover:bg-slate-700 disabled:opacity-30 text-xs leading-none" type="button">+</button>
+          </div>
+          <button onClick={handleBuy} disabled={acting}
+            className="px-2 h-5 text-[10px] font-medium rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-40 text-white" type="button">
+            {acting ? '⏳' : '买入'}
           </button>
-          <input
-            type="number"
-            value={vol}
-            onChange={e => {
-              const n = parseInt(e.target.value || '0', 10);
-              if (isNaN(n)) { setVol(100); return; }
-              // 强制 100 整数倍（向上取整）
-              setVol(Math.max(100, Math.min(99_900, Math.ceil(n / 100) * 100)));
-            }}
-            disabled={acting}
-            className="w-14 h-6 text-center text-xs bg-transparent text-slate-200 border-x border-slate-700/60 focus:outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none"
-            step={100}
-            min={100}
-            max={99900}
-            title="调整股数（100 整数倍）"
-          />
-          <button
-            onClick={incVol}
-            disabled={acting || vol >= 99_900}
-            className="w-7 h-6 text-slate-300 hover:bg-slate-700 disabled:opacity-30 disabled:cursor-not-allowed text-sm leading-none"
-            title="增加 100 股"
-            type="button"
-          >
-            +
+          <button onClick={handleSell} disabled={acting || sellExceedsHolding}
+            className={`px-2 h-5 text-[10px] font-medium rounded text-white ${sellExceedsHolding ? 'bg-slate-700 opacity-40' : 'bg-emerald-600 hover:bg-emerald-500'} ${acting ? 'opacity-40' : ''}`} type="button">
+            卖出
+          </button>
+          <button onClick={handleClear} disabled={acting}
+            className="px-1.5 h-5 text-[9px] text-red-400 hover:text-red-300 disabled:opacity-30" title="清仓" type="button">
+            清仓
           </button>
         </div>
-        <span className="text-[10px] text-slate-500 mr-0.5" title={`估算金额 ¥${(price * vol).toFixed(0)}`}>
-          ¥{(price * vol / 1000).toFixed(1)}k
-        </span>
-
-        {/* 买入 */}
-        <button
-          onClick={handleBuy}
-          disabled={acting}
-          className="flex-1 h-6 text-[11px] font-medium rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-40 disabled:cursor-not-allowed text-white flex items-center justify-center gap-1"
-          title={`按市价买入 ${vol} 股 ${pos.name || pos.code}（估算 ¥${(price * vol).toFixed(0)}）`}
-          type="button"
-        >
-          {acting ? <span className="animate-pulse">⏳</span> : <>🟢 买入</>}
-        </button>
-
-        {/* 卖出 */}
-        <button
-          onClick={handleSell}
-          disabled={acting || sellExceedsHolding}
-          className={`flex-1 h-6 text-[11px] font-medium rounded text-white flex items-center justify-center gap-1 disabled:cursor-not-allowed ${
-            sellExceedsHolding
-              ? 'bg-slate-700 opacity-40'
-              : 'bg-emerald-600 hover:bg-emerald-500'
-          } ${acting ? 'opacity-40' : ''}`}
-          title={sellExceedsHolding
-            ? `持仓仅 ${pos.volume} 股，无法卖出 ${vol} 股`
-            : `按市价卖出 ${vol} 股 ${pos.name || pos.code}`}
-          type="button"
-        >
-          {acting ? <span className="animate-pulse">⏳</span> : <>🔴 卖出</>}
-        </button>
-
-        {/* 清仓 */}
-        <button
-          onClick={handleClear}
-          disabled={acting}
-          className="h-6 w-7 text-[11px] font-medium rounded bg-slate-700 hover:bg-slate-600 disabled:opacity-40 text-slate-200 border border-slate-600 flex items-center justify-center"
-          title={`清仓全部 ${pos.volume} 股`}
-          type="button"
-        >
-          🧹
-        </button>
       </div>
     </div>
   );
@@ -385,7 +353,7 @@ function exportAccountCsv(
   URL.revokeObjectURL(url);
 }
 
-export function SimulatorSnapshot() {
+export function SimulatorSnapshot({ onShowDetail }: { onShowDetail?: (stock: { code: string; name?: string }) => void } = {}) {
   const [account, setAccount] = useState<AccountSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [acting, setActing] = useState(false);
@@ -861,6 +829,7 @@ export function SimulatorSnapshot() {
                     pos={p}
                     acting={!!actingByCode[p.code]}
                     onOrder={submitOrder}
+                    onShowDetail={onShowDetail}
                   />
                 ))}
               </div>
