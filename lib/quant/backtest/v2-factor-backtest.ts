@@ -30,12 +30,18 @@ export interface BacktestConfig {
   benchmark: string;        // 基准代码（默认 000300.SH 沪深 300）
   poolSize: number;         // 股票池大小
   longShort: boolean;       // 是否启用 long-short（多空对冲；默认 true）
+  /** 初始资金（用于市场冲击模型计算订单金额） */
+  initialCash?: number;
   /** 滑点（bps，10bps=0.1%），买入/卖出各扣一次 */
   slippageBps?: number;
   /** 手续费（百分比），含佣金+印花税，默认 0.00075=万7.5 */
   commissionPct?: number;
   /** T+1 真实模拟：当日买入的股票次日锁定，不能卖出，只能加仓 */
   tPlusOne?: boolean;
+  /** 市场冲击模型：基于 Almgren-Chriss 动态滑点（Q/V 参与率驱动） */
+  useMarketImpact?: boolean;
+  /** 市场冲击系数 η（默认 0.5，越大冲击越强） */
+  marketImpactEta?: number;
 }
 
 // -- 默认交易成本（A股）--
@@ -337,8 +343,8 @@ export async function runBacktest(config: BacktestConfig): Promise<BacktestResul
 
     // 计算次日收益（含交易成本）
     const isRebalance = (i % config.rebalanceDays === 0) || i === 0;
-    const longDailyRet = computeAvgReturn(allKlines, longTop, date, nextDate, config, isRebalance, longRebalanceCount);
-    const shortDailyRet = shortTop.length > 0 ? computeAvgReturn(allKlines, shortTop, date, nextDate, config, isRebalance, shortRebalanceCount) : 0;
+    const longDailyRet = computeAvgReturn(allKlines, longTop, date, nextDate, config, isRebalance, longRebalanceCount, config.initialCash);
+    const shortDailyRet = shortTop.length > 0 ? computeAvgReturn(allKlines, shortTop, date, nextDate, config, isRebalance, shortRebalanceCount, config.initialCash) : 0;
     const longShortDailyRet = longDailyRet - shortDailyRet;
     const benchRet = computeAvgReturn(allKlines, [config.benchmark], date, nextDate);
 
@@ -398,11 +404,14 @@ function computeAvgReturn(
   nextDate: string,
   config?: BacktestConfig,
   isRebalanceDay?: boolean,  // 调仓日才扣交易成本
-  costCount?: number          // 需要扣交易成本的股票数（仅 T+1 模式使用，后面的锁仓不扣）
+  costCount?: number,         // 需要扣交易成本的股票数（仅 T+1 模式使用，后面的锁仓不扣）
+  totalCapital?: number,      // 总资金（市场冲击模型用于算订单金额）
 ): number {
   if (codes.length === 0) return 0;
-  const slippage = (config?.slippageBps ?? DEFAULT_SLIPPAGE_BPS) / 10000;
+  const baseSlippage = (config?.slippageBps ?? DEFAULT_SLIPPAGE_BPS) / 10000;
   const commission = config?.commissionPct ?? DEFAULT_COMMISSION_PCT;
+  const useMarketImpact = config?.useMarketImpact ?? false;
+  const eta = config?.marketImpactEta ?? 0.5;
   let sumRet = 0, count = 0;
   for (let idx = 0; idx < codes.length; idx++) {
     const code = codes[idx];
@@ -413,6 +422,25 @@ function computeAvgReturn(
     if (!todayBar || !nextBar || todayBar.close === 0) continue;
     let ret: number;
     const isNewBuy = isRebalanceDay && (costCount === undefined || idx < costCount);
+
+    // P0-2: 市场冲击滑点（单股订单量 = 总资金 / 股票数）
+    let slippage = baseSlippage;
+    if (useMarketImpact && isNewBuy && totalCapital && todayBar.close > 0) {
+      // 估算：均分资金下单，每只股票约 totalCapital/codes.length
+      const orderValue = totalCapital / codes.length;
+      const orderShares = Math.floor(orderValue / todayBar.close / 100) * 100;
+      const dailyVolume = (todayBar.volume || 0) * 100; // volume单位为手
+      if (dailyVolume > 0 && orderShares > 0) {
+        const participationRate = orderShares / dailyVolume;
+        // Almgren-Chriss简化: 冲击 = η * σ_daily * sqrt(Q/V)
+        const dailyVol = 0.02; // 保守估计2%日均波动
+        const impact = eta * dailyVol * Math.sqrt(Math.min(participationRate, 0.5));
+        const spread = 0.0002; // 2bps买卖价差
+        slippage = Math.max(baseSlippage * 0.5, impact + spread);
+        slippage = Math.min(slippage, 0.005); // cap 50bps
+      }
+    }
+
     if (isNewBuy) {
       // 新买入：买入价（今收 + 滑点），卖出价（明收 - 滑点），扣手续费
       const buyPrice = todayBar.close * (1 + slippage);

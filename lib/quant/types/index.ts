@@ -65,6 +65,8 @@ export interface Position {
   marketValue: number; // 市值
   unrealizedPnL: number; // 浮动盈亏
   realizedPnL: number;   // 已实现盈亏
+  /** N-P0-2: 买入时的因子贡献（8大类，用于绩效归因） */
+  factorContributions?: Record<string, number>;
 }
 
 /** 账户 */
@@ -87,6 +89,8 @@ export interface Signal {
   name?: string;     // 股票名称
   strength: number;  // 信号强度 0-1
   reason: string;    // 信号原因
+  /** N-P0-2: 因子贡献（8大类），买入时记录到 Position */
+  factorContributions?: Record<string, number>;
   /** 组合策略的子信号详情（仅组合策略时填充） */
   subSignals?: SubSignalInfo[];
 }
@@ -125,7 +129,7 @@ export interface RiskRule {
   id: string;
   name: string;
   enabled: boolean;
-  type: 'stop_loss' | 'stop_profit' | 'position_limit' | 'single_order_limit' | 'daily_loss_limit';
+  type: 'stop_loss' | 'stop_profit' | 'position_limit' | 'single_order_limit' | 'daily_loss_limit' | 'portfolio_risk' | 'barra_exposure';
   threshold: number;  // 阈值
   action: 'close' | 'reject' | 'warn';
 }

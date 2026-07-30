@@ -582,15 +582,15 @@ export default function SimulatorPanel() {
     setSystemLogs(prev => [{ time: Date.now(), type, msg }, ...prev].slice(0, 200));
   };
 
-  // 生成交易总结
   const generateSummary = useCallback(() => {
     if (!account) return;
     const closedTrades = trades.filter(t => t.direction === 'short');
     const winTrades = closedTrades.filter(t => (t.pnl || 0) > 0).length;
-    const totalReturn = account.totalAssets - 1000000;
+    const initialCash = account.initialCash || 1000000;
+    const totalReturn = account.totalAssets - initialCash;
     setStats({
       totalReturn,
-      totalReturnPct: totalReturn / 1000000,
+      totalReturnPct: totalReturn / initialCash,
       winRate: closedTrades.length > 0 ? winTrades / closedTrades.length : 0,
       totalTrades: trades.length,
       maxDrawdown: 0,

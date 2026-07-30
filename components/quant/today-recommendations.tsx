@@ -3,6 +3,7 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { toast } from 'sonner';
 import { motion, AnimatePresence } from 'motion/react';
+import { WalkforwardButton } from '@/components/quant/walkforward-button';
 import { StockTable, toStockRow } from '@/components/quant/stock-table';
 import { ErrorBoundary } from '@/components/error-boundary';
 import { useAutoPilot } from '@/components/quant/auto-pilot-provider';
@@ -895,6 +896,22 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
     if (codes.length === 0 || adding) return;
     setAdding(true);
     setMsg('');
+
+    // N-P0-2: 提取因子贡献
+    const factorContribs: Record<string, Record<string, number>> = {};
+    for (const code of codes) {
+      const pick = picks.find(p => p.code === code);
+      if (pick?.factorScores) {
+        try {
+          const fs = JSON.parse(pick.factorScores);
+          if (fs.contributions && typeof fs.contributions === 'object') {
+            factorContribs[code] = fs.contributions;
+          }
+        } catch { /* ignore parse errors */ }
+      }
+    }
+    const hasContributions = Object.keys(factorContribs).length > 0;
+
     try {
       const res = await fetch('/api/simulator', {
         method: 'POST',
@@ -903,6 +920,7 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
           action: 'addCodes',
           codes,
           strategyType: 'factor',
+          ...(hasContributions ? { factorContributions: factorContribs } : {}),
         }),
       });
       const json = await res.json();
@@ -1004,11 +1022,32 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
       // 如果要求"同时启动自动驾驶"：先把股票加入模拟器策略池，再开启 autopilot
       if (autoEnable) {
         setMsg('📡🤖 正在加入策略池并启动自动驾驶...');
+
+        // N-P0-2: 提取因子贡献
+        const factorContribs: Record<string, Record<string, number>> = {};
+        for (const code of codes) {
+          const pick = picks.find(p => p.code === code);
+          if (pick?.factorScores) {
+            try {
+              const fs = JSON.parse(pick.factorScores);
+              if (fs.contributions && typeof fs.contributions === 'object') {
+                factorContribs[code] = fs.contributions;
+              }
+            } catch { /* ignore parse errors */ }
+          }
+        }
+        const hasContributions = Object.keys(factorContribs).length > 0;
+
         // 1. 写入模拟器策略池
         const simRes = await fetch('/api/simulator', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'addCodes', codes, strategyType: 'factor' }),
+          body: JSON.stringify({
+            action: 'addCodes',
+            codes,
+            strategyType: 'factor',
+            ...(hasContributions ? { factorContributions: factorContribs } : {}),
+          }),
         });
         const simJson = await simRes.json();
         if (!simJson.success) throw new Error(simJson.error || '加入策略池失败');
@@ -1017,7 +1056,12 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
           await fetch('/api/simulator', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: 'start', codes, strategyType: 'factor' }),
+            body: JSON.stringify({
+              action: 'start',
+              codes,
+              strategyType: 'factor',
+              ...(hasContributions ? { factorContributions: factorContribs } : {}),
+            }),
           });
         }
         // 3. 开启自动驾驶
@@ -1060,6 +1104,7 @@ export function TodayRecommendations({ onAddToSimulator, onShowDetail, onShowSco
       {perfAttribution && perfAttribution.sampleSize >= 2 && (
         <PerfAttributionCard data={perfAttribution} />
       )}
+      <WalkforwardButton period={period} />
       <div className="mb-3">
         <div className="min-w-0">
           <h2 className="text-lg font-bold text-slate-100 flex items-center gap-2 flex-wrap">

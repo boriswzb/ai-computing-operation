@@ -11,6 +11,8 @@ import { KBar, Order, OrderStatus, Account, Position, Direction, Signal } from '
 import { Strategy, MACDStrategy, KDJStrategy, MAStrategy, BollingerStrategy, RSIStrategy } from '../strategies/strategy-engine';
 import { StrategyEnsemble, EnsembleMode, createVotingEnsemble, createFilterEnsemble, createWeightedEnsemble, createDynamicEnsemble } from '../strategies/strategy-ensemble';
 import { RiskEngine, PositionManager } from '../risk/risk-engine';
+import { generatePortfolioRiskReport, type PortfolioRiskReport } from '../risk/portfolio-risk';
+import { getEffectiveSlippage, DEFAULT_MARKET_IMPACT_CONFIG, type MarketImpactConfig } from '../risk/market-impact';
 import { AdvancedPositionManager, StopConfig } from '../risk/position-manager';
 import { PositionSizer, PositionSizingConfig } from '../risk/position-sizer';
 import { MarketRegimeClassifier, MarketBreadthData } from '../market/market-regime';
@@ -20,6 +22,8 @@ import { WilliamsRStrategy, BiasStrategy, MFIStrategy, StochasticStrategy, Volum
 import { HighDividendStrategy, LowVolatilityStrategy, DualLowCBStrategy } from '../strategies/v4-defensive-strategies';
 import { CircuitBreaker } from '../risk/circuit-breaker';
 import { StrategyRotator } from '../strategies/regime-rotator';
+import { getIndustry } from '../industry-map';
+import { getFactorContributions } from '../factor/v2/factor-contribution-store';
 
 // ==================== 策略工厂 ====================
 
@@ -103,6 +107,13 @@ export class LiveSimulator {
   private kbarsCache: Map<string, KBar[]> = new Map();
   // P1-1 修复：实时报价缓存（用于 fillOrder/processOrderBook/止损检查，不再用 random）
   private realtimeCache: Map<string, { price: number; timestamp: number }> = new Map();
+  // 条件单（止损/止盈）
+  private conditionalOrders: Map<string, { stopLoss?: number; takeProfit?: number }> = new Map();
+  // P0-1: 组合风险 — 用于 CVaR/相关性计算的历史净值序列
+  private dailyPortfolioValues: number[] = [];
+  private lastPortfolioRiskDay: string = '';
+  private portfolioRiskReport: PortfolioRiskReport | null = null;
+
 
   /** 信号历史（用于给用户推送提醒） */
   private signalHistory: Signal[] = [];
@@ -180,6 +191,13 @@ export class LiveSimulator {
     this.strategies.delete(code);
     this.ensembles.delete(code);
     this.tradingCodes = this.tradingCodes.filter(c => c !== code);
+  }
+
+  /** 移除交易代码（含策略和组合） */
+  removeTradingCode(code: string): void {
+    this.tradingCodes = this.tradingCodes.filter(c => c !== code);
+    this.strategies.delete(code);
+    this.ensembles.delete(code);
   }
 
   getStrategy(code: string): Strategy | undefined {
@@ -535,6 +553,18 @@ export class LiveSimulator {
     this.updateAccount();
     this.notifyAccount();
     this.processOrderBook();
+
+    // P0-1: 组合风险评估（每日收盘时计算一次）
+    if (hour === 15 && minute === 0 && todayStr !== this.lastPortfolioRiskDay) {
+      // 记录当日净值用于后续收益率计算
+      this.dailyPortfolioValues.push(this.account.totalAssets);
+      if (this.dailyPortfolioValues.length > 252) {
+        this.dailyPortfolioValues.shift();  // 保留一年
+      }
+      this.computeAndUpdatePortfolioRisk();
+      this.lastPortfolioRiskDay = todayStr;
+    }
+
     // 每日净值记录：每个交易日收盘后写一次（15:00 后）—— 用于 IDB equityPoints
     // 引擎只写一次/天（按 todayStr 去重），前端 sparkline 才有数据
     if (hour === 15 && minute === 0 && todayStr !== this.lastEquityRecordedDay) {
@@ -797,31 +827,60 @@ export class LiveSimulator {
       } catch { /* realtime 拉取失败不影响成交 */ }
     }
 
+    // P0-2: 市场冲击滑点调整（基于成交量+波动率）
+    const fillPrice = this.computeFillPrice(order.code, order.volume, order.direction, currentPrice);
+
     order.filledVolume = order.volume;
     order.status = 'filled';
     // P1-A 修复：写回成交价到 order 对象，让 API 响应/前端能拿到真实价格
-    order.price = currentPrice;
-    (order as any).filledPrice = currentPrice;
+    order.price = fillPrice;
+    (order as any).filledPrice = fillPrice;
 
     if (order.direction === 'long') {
       // Bug2 fix: 传递今日日期（YYYYMMDD）给 positionManager，用于追踪 T+1
       const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-      this.positionManager.openPosition(order.code, order.volume, currentPrice, 'long', todayStr);
-      const cost = order.volume * currentPrice;
+      // N-P0-2: 查找因子贡献并传递
+      const factorContribs = this.persistUserId
+        ? getFactorContributions(this.persistUserId, order.code)
+        : undefined;
+      this.positionManager.openPosition(order.code, order.volume, fillPrice, 'long', todayStr, factorContribs);
+      const cost = order.volume * fillPrice;
       this.account.cash -= cost;
-      this.log('trade', `买入 ${order.code} × ${order.volume}股 @ ¥${currentPrice.toFixed(2)}`);
+      const slippageBps = (fillPrice - currentPrice) / currentPrice * 10000;
+      this.log('trade', `买入 ${order.code} × ${order.volume}股 @ ¥${fillPrice.toFixed(2)} (冲击${slippageBps.toFixed(1)}bps)${factorContribs ? ' [+因子归因]' : ''}`);
     } else {
-      const pnl = this.positionManager.closePosition(order.code, order.volume, currentPrice);
+      const pnl = this.positionManager.closePosition(order.code, order.volume, fillPrice);
       this.account.totalPnL += pnl;
-      this.account.cash += order.volume * currentPrice;
+      this.account.cash += order.volume * fillPrice;
+      const slippageBps = (currentPrice - fillPrice) / currentPrice * 10000;
       const profit = pnl >= 0 ? `+¥${pnl.toFixed(2)}` : `-¥${Math.abs(pnl).toFixed(2)}`;
-      this.log('trade', `卖出 ${order.code} × ${order.volume}股 @ ¥${currentPrice.toFixed(2)} → ${profit}`);
+      this.log('trade', `卖出 ${order.code} × ${order.volume}股 @ ¥${fillPrice.toFixed(2)} (冲击${slippageBps.toFixed(1)}bps) → ${profit}`);
     }
 
     // Bug1 fix: fillOrder 调用 updateAccount() 即可自动同步到 RiskEngine（updateAccount 内部已同步）
     this.updateAccount();
-    this.notifyTrade(order, currentPrice);
+    this.notifyTrade(order, fillPrice);
     return order;
+  }
+
+  /**
+   * P0-2: 计算市场冲击调整后的成交价
+   * 基于 Almgren-Chriss 模型：冲击 = η * σ * sqrt(Q/V)
+   */
+  private computeFillPrice(
+    code: string,
+    volume: number,
+    direction: 'long' | 'short',
+    basePrice: number,
+  ): number {
+    if (basePrice <= 0) return basePrice;
+
+    const bars = this.kbarsCache.get(code) || [];
+    const { slippageBps } = getEffectiveSlippage(volume, basePrice, bars, direction);
+
+    // 买入时价格向上滑，卖出时向下滑
+    const sign = direction === 'long' ? 1 : -1;
+    return basePrice * (1 + sign * slippageBps / 10000);
   }
 
   private processOrderBook(): void {
@@ -1056,11 +1115,104 @@ export class LiveSimulator {
     this.account.positions = positions;
     // 成交后更新风控引擎
     this.riskEngine.updateAccount(this.account);
-    
+
+    // N-P1-3: 同步行业映射到风控引擎（供 Barra 行业暴露规则使用）
+    this.syncRiskEngineIndustryMap(positions);
+
     // P0: 立即持久化到 SQLite
     if (this.persistUserId) {
-      simulatorPersistence.syncCurrentToDisk(this.persistUserId).catch(e => { console.warn("sync error:", e); });
+      simulatorPersistence.syncCurrentToDisk(this.persistUserId, this).catch(e => { console.warn("sync error:", e); });
     }
+  }
+
+  /**
+   * N-P1-3: 根据当前持仓构建行业映射并同步到风控引擎
+   */
+  private syncRiskEngineIndustryMap(positions: Position[]): void {
+    const map = new Map<string, string>();
+    for (const pos of positions) {
+      const industry = getIndustry(pos.code);
+      map.set(pos.code, industry || '未分类');
+    }
+    this.riskEngine.setIndustryMap(map);
+  }
+
+  /**
+   * P0-1: 计算并更新组合风险评分
+   * 每日收盘后执行一次，基于当日持仓和历史数据
+   */
+  computeAndUpdatePortfolioRisk(): void {
+    const positions = this.positionManager.getAllPositions();
+    if (positions.length < 2) {
+      this.riskEngine.setPortfolioRiskScore(0);
+      return;
+    }
+
+    // 构建每只股票的收益率序列
+    const returnsByCode: Record<string, number[]> = {};
+    const industryFn = (code: string) => {
+      try {
+        const { getIndustry } = require('@/lib/quant/industry-map');
+        return getIndustry(code);
+      } catch { return '未分类'; }
+    };
+
+    for (const pos of positions) {
+      const bars = this.kbarsCache.get(pos.code) || [];
+      if (bars.length >= 5) {
+        const rets: number[] = [];
+        for (let i = 1; i < bars.length; i++) {
+          const prev = bars[i - 1].close;
+          if (prev > 0) {
+            rets.push((bars[i].close - prev) / prev);
+          }
+        }
+        if (rets.length > 0) {
+          returnsByCode[pos.code] = rets;
+        }
+      }
+    }
+
+    // 组合日收益率（简化：用各股日收益 × 持仓权重加权）
+    let portfolioReturns: number[] = [];
+    if (this.dailyPortfolioValues.length >= 2) {
+      portfolioReturns = [];
+      for (let i = 1; i < this.dailyPortfolioValues.length; i++) {
+        const prev = this.dailyPortfolioValues[i - 1];
+        if (prev > 0) {
+          portfolioReturns.push((this.dailyPortfolioValues[i] - prev) / prev);
+        }
+      }
+    }
+
+    const report = generatePortfolioRiskReport(
+      positions,
+      this.account.totalAssets,
+      portfolioReturns,
+      returnsByCode,
+      industryFn,
+      undefined // 市值暂不使用（数据获取较贵）
+    );
+
+    this.portfolioRiskReport = report;
+    this.riskEngine.setPortfolioRiskScore(report.score);
+
+    if (report.level !== 'low') {
+      console.log(`[PortfolioRisk] 评分=${report.score}/100 (${report.level}), ` +
+        `相关=${report.correlation.avgCorrelation.toFixed(2)}, ` +
+        `CVaR95=${report.cvar.cvar95.toFixed(0)}, ` +
+        `HHI=${report.concentration.hhi.toFixed(3)}`);
+      if (report.recommendations.length > 0) {
+        for (const rec of report.recommendations.slice(0, 3)) {
+          console.log(`  -> ${rec}`);
+        }
+      }
+    }
+  }
+
+  /** 获取最新组合风险报告（供前端API展示） */
+  getPortfolioRiskReport(): PortfolioRiskReport | null {
+    return this.portfolioRiskReport;
   }
 
   getAccount(): Account {
@@ -1222,6 +1374,40 @@ export class LiveSimulator {
   }
 
   setPersistUserId(uid: string): void { this.persistUserId = uid; }
+
+  /** 设置条件单（止损/止盈价格） */
+  setConditionalOrder(code: string, stopLoss?: number, takeProfit?: number): void {
+    if (stopLoss === undefined && takeProfit === undefined) {
+      this.conditionalOrders.delete(code);
+    } else {
+      this.conditionalOrders.set(code, { stopLoss, takeProfit });
+    }
+  }
+
+  /** 获取所有条件单 */
+  getConditionalOrders(): Array<{ code: string; stopLoss?: number; takeProfit?: number }> {
+    return Array.from(this.conditionalOrders.entries()).map(([code, o]) => ({ code, ...o }));
+  }
+
+  /** 检查条件单是否触发（在主循环中调用） */
+  checkConditionalOrders(quotes: Map<string, { price: number }>): void {
+    for (const [code, order] of this.conditionalOrders.entries()) {
+      const quote = quotes.get(code);
+      if (!quote) continue;
+      const pos = this.positionManager.getPosition(code);
+      if (!pos || pos.volume <= 0) continue;
+
+      if (order.stopLoss && quote.price <= order.stopLoss) {
+        this.submitOrder(code, 'short', 'market', pos.volume, quote.price, 'auto');
+        this.conditionalOrders.delete(code);
+        this.log('info', `🛑 条件单触发：${code} 止损价 ${order.stopLoss}，当前价 ${quote.price}`);
+      } else if (order.takeProfit && quote.price >= order.takeProfit) {
+        this.submitOrder(code, 'short', 'market', pos.volume, quote.price, 'auto');
+        this.conditionalOrders.delete(code);
+        this.log('info', `🎯 条件单触发：${code} 止盈价 ${order.takeProfit}，当前价 ${quote.price}`);
+      }
+    }
+  }
 
   /**
    * 实时更新风控设置（速览模式 ⏰ 风险设置面板调用，UI 改动即时生效）

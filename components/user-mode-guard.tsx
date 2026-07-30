@@ -128,9 +128,11 @@ export function UserModeGuard({ children }: { children: ReactNode }) {
     }
   }, [inviteStatus.enabled, inviteStatus.invited, inviteStatus.username]);
 
-  // /quant 路径不弹邀请模态（量化页面默认 guest 访问）
+  // /quant 和 /ai-training 路径不弹邀请模态（量化/训练页面默认 guest 访问）
   const isExemptPath = typeof window !== 'undefined' && (
-    window.location.pathname.startsWith('/quant')
+    window.location.pathname.startsWith('/quant') ||
+    window.location.pathname.startsWith('/ai-training') ||
+    window.location.pathname.startsWith('/gpu')
   );
 
   const [forceShowModal, setForceShowModal] = useState(false);

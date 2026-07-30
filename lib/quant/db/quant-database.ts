@@ -107,7 +107,7 @@ CREATE TABLE IF NOT EXISTS accounts (
   frozen           REAL NOT NULL DEFAULT 0,
   total_assets     REAL NOT NULL DEFAULT 1000000,
   status           TEXT NOT NULL DEFAULT 'paused' CHECK(status IN ('running','paused','closed')),
-  auto_pilot       INTEGER NOT NULL DEFAULT 0,
+  auto_pilot       INTEGER NOT NULL DEFAULT 1,
   max_position_pct REAL NOT NULL DEFAULT 0.2,
   stop_loss_pct    REAL NOT NULL DEFAULT 0.07,
   take_profit_pct  REAL NOT NULL DEFAULT 0.15,

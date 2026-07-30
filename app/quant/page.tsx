@@ -34,6 +34,9 @@ import type { ScoreDetailStock } from '@/components/quant/score-detail-modal';
 import { TodayRecommendations } from '@/components/quant/today-recommendations';
 import { SimulatorSnapshot } from '@/components/quant/simulator-snapshot';
 import { AutoPilotProvider, useAutoPilot, SimOrder } from '@/components/quant/auto-pilot-provider';
+import { ProfitCalendar } from '@/components/quant/profit-calendar';
+import { FactorAttributionPanel } from '@/components/quant/factor-attribution-panel';
+import AutobotDashboard from '@/components/quant/autobot-dashboard';
 import { SignalReminder } from '@/components/quant/signal-reminder';
 import { optimizePortfolio, type BarraConfig } from '@/lib/quant/factor/v2/barra-optimizer';
 import { monteCarloTest, type MonteCarloResult } from '@/lib/quant/backtest/monte-carlo';
@@ -2535,13 +2538,14 @@ function generateReportMarkdown(
   buyAmount: number,
   sellAmount: number,
   benchmark: number | null,
-  ap: { totalAssets: number; totalPnL: number; isAutoPilot: boolean; tradingCodes: string[] }
+  ap: { totalAssets: number; totalPnL: number; isAutoPilot: boolean; tradingCodes: string[]; initialCash?: number }
 ): string {
   const today = dateKey;
   const formattedDate = `${today.slice(0, 4)}-${today.slice(4, 6)}-${today.slice(6, 8)}`;
   const buyOrders = autoOrders.filter(o => o.direction === 'long');
   const sellOrders = autoOrders.filter(o => o.direction === 'short');
-  const totalReturnPct = ap.totalAssets > 0 ? ((ap.totalAssets - 1_000_000) / 1_000_000) * 100 : 0;
+  const initialCash = ap.initialCash || 1_000_000;
+  const totalReturnPct = ap.totalAssets > 0 ? ((ap.totalAssets - initialCash) / initialCash) * 100 : 0;
   const md: string[] = [
     `# 📊 自动驾驶日报`,
     ``,
@@ -3129,13 +3133,14 @@ function generateWeeklyMarkdown(
   buyAmount: number,
   sellAmount: number,
   uniqueStocks: Set<string>,
-  ap: { totalAssets: number; totalPnL: number; isAutoPilot: boolean; tradingCodes: string[] },
+  ap: { totalAssets: number; totalPnL: number; isAutoPilot: boolean; tradingCodes: string[]; initialCash?: number },
   rating: { icon: string; text: string; color: string }
 ): string {
   const weekKey = getISOWeekKey(now);
   const startDate = new Date(now.getTime() - 7 * 24 * 3600 * 1000);
   const fmt = (d: Date) => `${d.getMonth() + 1}/${d.getDate()}`;
-  const totalReturnPct = ap.totalAssets > 0 ? ((ap.totalAssets - 1_000_000) / 1_000_000) * 100 : 0;
+  const initialCash = ap.initialCash || 1_000_000;
+  const totalReturnPct = ap.totalAssets > 0 ? ((ap.totalAssets - initialCash) / initialCash) * 100 : 0;
   const winRate = sells.length > 0 ? (sells.length / (buys.length + sells.length)) * 100 : 0;
   const md: string[] = [
     `# 🎯 智能复盘（周报）`,
@@ -3439,6 +3444,9 @@ export default function QuantLitePage() {
               <ErrorBoundary><BacktestPanel /></ErrorBoundary>
               <ErrorBoundary><SimulatorSnapshot onShowDetail={(s) => setSelectedDetail(s)} /></ErrorBoundary>
               <ErrorBoundary><EquityCurveChart /></ErrorBoundary>
+              <ErrorBoundary><ProfitCalendar /></ErrorBoundary>
+              <AutobotDashboard />
+              <FactorAttributionPanel />
               <ErrorBoundary><RiskSettingsPanel /></ErrorBoundary>
               <ErrorBoundary><PortfolioOverlapAnalysis /></ErrorBoundary>
               <ErrorBoundary><AIDiagnosisPanel /></ErrorBoundary>

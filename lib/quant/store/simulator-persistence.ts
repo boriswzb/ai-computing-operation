@@ -11,7 +11,7 @@
  *
  * 浏览器端（IndexedDB/Dexie）另有独立持久化层，前端 panel 触发
  */
-import { liveSimulator } from '../simulator/live-simulator';
+import { liveSimulator, LiveSimulator } from '../simulator/live-simulator';
 import { useAccountStore } from './account-store';
 import { db } from '../db/database';
 import type { DbPosition, DbTradeRecord, DbOrder } from '../db/schema';
@@ -32,12 +32,13 @@ const isBrowser = typeof window !== 'undefined';
 // ==================== 工具：从 liveSimulator 提取状态 ====================
 
 /**
- * 从 liveSimulator 提取当前完整状态，构造 SimulatorState
+ * 从指定引擎（或全局单例）提取当前完整状态，构造 SimulatorState
  */
-function snapshotSimulator(userId: string): SimulatorState {
-  const account = liveSimulator.getAccount();
-  const positions = (liveSimulator as any).positionManager?.getAllPositions?.() || [];
-  const ordersMap = (liveSimulator as any).orders as Map<string, any> | undefined;
+function snapshotSimulator(userId: string, targetEngine?: LiveSimulator): SimulatorState {
+  const engine = targetEngine || liveSimulator;
+  const account = engine.getAccount();
+  const positions = (engine as any).positionManager?.getAllPositions?.() || [];
+  const ordersMap = (engine as any).orders as Map<string, any> | undefined;
   const orders: PersistedOrder[] = [];
   if (ordersMap) {
     for (const o of ordersMap.values()) {
@@ -52,7 +53,7 @@ function snapshotSimulator(userId: string): SimulatorState {
   orders.sort((a, b) => b.timestamp - a.timestamp);
   const ordersLimited = orders.slice(0, 100);
 
-  const tradesMap = (liveSimulator as any).tradeHistory as Map<string, any> | undefined;
+  const tradesMap = (engine as any).tradeHistory as Map<string, any> | undefined;
   const trades: PersistedTrade[] = [];
   if (tradesMap) {
     for (const t of tradesMap.values()) {
@@ -66,8 +67,8 @@ function snapshotSimulator(userId: string): SimulatorState {
   trades.sort((a, b) => b.timestamp - a.timestamp);
   const tradesLimited = trades.slice(0, 200);
 
-  const buyRecords: PersistedBuyRecord[] = (liveSimulator as any).buyRecords || [];
-  const tradingCodes = liveSimulator.getTradingCodes?.() || [];
+  const buyRecords: PersistedBuyRecord[] = (engine as any).buyRecords || [];
+  const tradingCodes = engine.getTradingCodes?.() || [];
 
   return {
     userId,
@@ -95,76 +96,77 @@ function snapshotSimulator(userId: string): SimulatorState {
     buyRecords,
     runtime: {
       tradingCodes,
-      strategyType: (liveSimulator as any).currentStrategyType,
-      ensembleType: (liveSimulator as any).currentEnsembleType,
-      autoPilot: liveSimulator.isAutoPilotActive?.() || false,
+      strategyType: (engine as any).currentStrategyType,
+      ensembleType: (engine as any).currentEnsembleType,
+      autoPilot: engine.isAutoPilotActive?.() || false,
       watchlist: [],
     },
   };
 }
 
 /**
- * 把 SimulatorState 恢复到 liveSimulator
+ * 把 SimulatorState 恢复到指定的引擎（或全局单例）
  */
-function applyState(state: SimulatorState): void {
-  // P2-14 修复：引擎运行时（有 update 循环）不覆盖运行时状态，避免清掉刚创建的风控订单
-  const engineActive = liveSimulator.isActive() && (liveSimulator as any).updateInterval;
+function applyState(state: SimulatorState, targetEngine?: LiveSimulator): void {
+  const engine = targetEngine || liveSimulator;
+    // P2-14 修复：引擎运行时（有 update 循环）不覆盖运行时状态，避免清掉刚创建的风控订单
+    const engineActive = engine.isActive() && (engine as any).updateInterval;
 
-  // 账户资金（始终从持久化恢复资金）
-  (liveSimulator as any).account = {
-    cash: state.account.cash,
-    frozen: state.account.frozen,
-    totalAssets: state.account.totalAssets,
-    totalPnL: state.account.totalPnL,
-    initialCash: state.account.initialCash,
-    positions: [],
-  };
+    // 账户资金（始终从持久化恢复资金）
+    (engine as any).account = {
+      cash: state.account.cash,
+      frozen: state.account.frozen,
+      totalAssets: state.account.totalAssets,
+      totalPnL: state.account.totalPnL,
+      initialCash: state.account.initialCash,
+      positions: [],
+    };
 
-  if (!engineActive) {
-    // 引擎未运行时：完整恢复持仓
-    const positionManager = (liveSimulator as any).positionManager;
-    if (positionManager?.restorePosition) {
+    if (!engineActive) {
+      // 引擎未运行时：完整恢复持仓
+      const positionManager = (engine as any).positionManager;
+      if (positionManager?.restorePosition) {
+        for (const p of state.positions) {
+          positionManager.restorePosition({
+            code: p.code, volume: p.volume, avgCost: p.avgCost,
+            currentPrice: p.currentPrice, marketValue: p.marketValue,
+            unrealizedPnL: p.unrealizedPnL, realizedPnL: p.realizedPnL,
+          });
+        }
+      }
+
+      // T+1 记录
+      const restoredBuyDates = new Map<string, string>();
       for (const p of state.positions) {
-        positionManager.restorePosition({
-          code: p.code, volume: p.volume, avgCost: p.avgCost,
-          currentPrice: p.currentPrice, marketValue: p.marketValue,
-          unrealizedPnL: p.unrealizedPnL, realizedPnL: p.realizedPnL,
-        });
+        if (p.buyDate) restoredBuyDates.set(p.code, p.buyDate);
       }
-    }
+      positionManager?.restoreBuyDates?.(restoredBuyDates);
 
-    // T+1 记录
-    const restoredBuyDates = new Map<string, string>();
-    for (const p of state.positions) {
-      if (p.buyDate) restoredBuyDates.set(p.code, p.buyDate);
-    }
-    positionManager?.restoreBuyDates?.(restoredBuyDates);
-
-    // 订单（引擎未运行时才清，运行时订单由 update 循环管理）
-    const ordersMap = (liveSimulator as any).orders as Map<string, any> | undefined;
-    if (ordersMap) {
-      ordersMap.clear();
-      for (const o of state.orders) {
-        ordersMap.set(o.id, { ...o, source: (o as any).source });
+      // 订单（引擎未运行时才清，运行时订单由 update 循环管理）
+      const ordersMap = (engine as any).orders as Map<string, any> | undefined;
+      if (ordersMap) {
+        ordersMap.clear();
+        for (const o of state.orders) {
+          ordersMap.set(o.id, { ...o, source: (o as any).source });
+        }
       }
-    }
 
-    // 成交历史
-    const tradesMap = (liveSimulator as any).tradeHistory as Map<string, any> | undefined;
-    if (tradesMap) {
-      tradesMap.clear();
-      for (const t of state.trades) {
-        tradesMap.set(t.id, { ...t });
+      // 成交历史
+      const tradesMap = (engine as any).tradeHistory as Map<string, any> | undefined;
+      if (tradesMap) {
+        tradesMap.clear();
+        for (const t of state.trades) {
+          tradesMap.set(t.id, { ...t });
+        }
       }
+
+      // buyRecords
+      (engine as any).buyRecords = state.buyRecords.map(b => ({ ...b }));
     }
 
-    // buyRecords
-    (liveSimulator as any).buyRecords = state.buyRecords.map(b => ({ ...b }));
+    // 触发账户重算
+    engine.updateAccount?.();
   }
-
-  // 触发账户重算
-  liveSimulator.updateAccount?.();
-}
 
 // ==================== 持久化服务 ====================
 
@@ -174,7 +176,7 @@ class SimulatorPersistence {
    * - 浏览器：IndexedDB
    * - 服务器：JSON 文件
    */
-  async restore(userId: string): Promise<{
+  async restore(userId: string, targetEngine?: LiveSimulator): Promise<{
     restored: boolean;
     tradingCodes: string[];
     strategyType?: string;
@@ -192,8 +194,8 @@ class SimulatorPersistence {
         if (!state) {
           return { restored: false, tradingCodes: [], autoPilot: false };
         }
-        // 注入到 liveSimulator
-        applyState(state);
+        // 注入到目标引擎（或默认全局单例）
+        applyState(state, targetEngine);
         // 节流日志：restore 被 /api/simulator GET 频繁调用，5s 一次的"恢复"信息会刷屏
         // 只在数据真的有变化时打印，或每 60s 最多打一次
         const lastLogKey = `__sim_restore_log_${userId}`;
@@ -401,8 +403,22 @@ class SimulatorPersistence {
    */
   async findOrCreateAccount(userId: string, initialCash: number): Promise<string> {
     if (!isBrowser) {
-      // 服务器侧直接用 userId 作为 accountId 标识
-      return `srv_${userId}`;
+      // 服务器侧：确保账户存在
+      const accountId = `srv_${userId}`;
+      const { getQuantDb } = await import('../db/quant-database');
+      const db = await getQuantDb();
+      const existing = db.exec('SELECT id FROM accounts WHERE id = ?', [accountId]);
+      if (!existing[0]?.values?.length) {
+        const ts = Math.floor(Date.now() / 1000);
+        db.run(
+          `INSERT INTO accounts (id, user_id, name, initial_cash, current_cash, total_assets, auto_pilot, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 1, 'paused', ?, ?)`,
+          [accountId, userId, `${userId}的模拟账户`, initialCash, initialCash, initialCash, ts, ts]
+        );
+        const { saveDb } = await import('../db/quant-database');
+        await saveDb();
+      }
+      return accountId;
     }
     try {
       const accounts = await db.accounts!.where('userId').equals(userId).toArray();
@@ -415,7 +431,7 @@ class SimulatorPersistence {
         id: accountId, userId, name: '模拟账户',
         initialCash, currentCash: initialCash, frozen: 0,
         totalAssets: initialCash, totalPnL: 0,
-        status: 'running', autoPilot: false,
+        status: 'running', autoPilot: true,
         boundStrategies: [], maxPositionPct: 0.2,
         stopLossPct: 0.07, takeProfitPct: 0.15,
         tradingCodes: [], createdAt: Date.now(), updatedAt: Date.now(),
@@ -779,11 +795,11 @@ class SimulatorPersistence {
   /**
    * 服务器侧：把当前内存状态写盘（API 路由在每个 POST 后调用）
    */
-  async syncCurrentToDisk(userId: string): Promise<void> {
+  async syncCurrentToDisk(userId: string, targetEngine?: LiveSimulator): Promise<void> {
     if (isBrowser) return;
     if (!userId) return;
     try {
-      const state = snapshotSimulator(userId);
+      const state = snapshotSimulator(userId, targetEngine);
       await simulatorStateStore.save(state);
     } catch (err) {
       console.error(`[SimulatorPersistence] syncCurrentToDisk failed for ${userId}:`, err);

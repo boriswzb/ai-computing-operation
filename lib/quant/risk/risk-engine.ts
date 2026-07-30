@@ -99,6 +99,34 @@ export class DailyLossLimitRule implements RiskRule {
   }
 }
 
+/** 组合风险规则 — 全局风险评分超阈值时阻止新开仓 */
+export class PortfolioRiskRule implements RiskRule {
+  id = 'portfolio_risk';
+  name = '组合风险规则';
+  enabled = true;
+  type: RiskRule['type'] = 'portfolio_risk';
+  threshold: number; // 风险评分阈值（0-100），超过则阻止开仓
+  action: RiskRule['action'] = 'reject';
+
+  constructor(threshold: number = 70) {
+    this.threshold = threshold;
+  }
+}
+
+/** N-P1-3: Barra 行业暴露控制 — 单行业占总持仓比例超阈值时阻止新开仓该行业 */
+export class BarraExposureRule implements RiskRule {
+  id = 'barra_exposure';
+  name = 'Barra 行业暴露';
+  enabled = true;
+  type: RiskRule['type'] = 'barra_exposure';
+  threshold: number; // 单行业占总持仓最大百分比（0-100，默认 30 = 30%）
+  action: RiskRule['action'] = 'reject';
+
+  constructor(threshold: number = 30) {
+    this.threshold = threshold;
+  }
+}
+
 // ==================== 风控引擎 ====================
 
 export class RiskEngine {
@@ -106,12 +134,19 @@ export class RiskEngine {
   private events: RiskEvent[] = [];
   private account: Account;
 
+  /** 当前组合风险评分（0-100），由外部更新 */
+  private portfolioRiskScore: number = 0;
+
+  /** N-P1-3: 代码→行业映射，由外部设置 */
+  private industryMap: Map<string, string> = new Map();
+
   constructor(initialCash: number = 1000000) {
     this.account = {
       cash: initialCash,
       frozen: 0,
       totalAssets: initialCash,
       totalPnL: 0,
+      initialCash,
       positions: []
     };
 
@@ -121,6 +156,28 @@ export class RiskEngine {
     this.addRule(new PositionLimitRule(100)); // 最大100手=10,000股
     this.addRule(new SingleOrderLimitRule(100000)); // 单笔最大10万
     this.addRule(new DailyLossLimitRule(0.05)); // 日亏5%停止交易
+    this.addRule(new PortfolioRiskRule(70)); // 组合风险评分>70阻止开仓
+    this.addRule(new BarraExposureRule(30)); // N-P1-3: 行业集中度>30%阻止新开仓
+  }
+
+  /** N-P1-3: 更新行业映射 */
+  setIndustryMap(map: Map<string, string>): void {
+    this.industryMap = map;
+  }
+
+  /** N-P1-3: 获取行业映射 */
+  getIndustryMap(): Map<string, string> {
+    return new Map(this.industryMap);
+  }
+
+  /** 更新组合风险评分 */
+  setPortfolioRiskScore(score: number): void {
+    this.portfolioRiskScore = Math.max(0, Math.min(100, score));
+  }
+
+  /** 获取当前组合风险评分 */
+  getPortfolioRiskScore(): number {
+    return this.portfolioRiskScore;
   }
 
   /** 添加风控规则 */
@@ -163,6 +220,22 @@ export class RiskEngine {
 
   /** 检查订单是否允许执行 */
   checkOrder(order: Order, currentPrice: number): { allowed: boolean; reason?: string } {
+    // P2-Fix: 现金不足检查（买入时必须有足够现金）
+    if (order.direction === 'long' && order.price > 0) {
+      const cost = order.price * order.volume;
+      if (cost > this.account.cash) {
+        const reason = `现金不足: 需 ¥${cost.toFixed(0)}，可用 ¥${this.account.cash.toFixed(0)}`;
+        this.addEvent({
+          ruleId: 'cash_check',
+          ruleName: '现金检查',
+          timestamp: Date.now(),
+          message: reason,
+          action: 'reject'
+        });
+        return { allowed: false, reason };
+      }
+    }
+
     // 检查各项规则
     for (const rule of this.rules.values()) {
       if (!rule.enabled) continue;
@@ -296,9 +369,60 @@ export class RiskEngine {
         }
         break;
       }
+
+      // -- P0-1: 组合风险评分门控 --
+      //   当全局风险评分超阈值时，阻止新开仓（买入），但不阻止减仓/清仓
+      case 'portfolio_risk': {
+        if (order.direction === 'long' && this.portfolioRiskScore > rule.threshold) {
+          return {
+            allowed: false,
+            reason: `组合风险评分 ${this.portfolioRiskScore} > ${rule.threshold}（${this.getRiskLevel()}），暂停开仓`
+          };
+        }
+        break;
+      }
+
+      // -- N-P1-3: Barra 行业集中度门控 --
+      //   当某行业占总持仓（含本单）比例超阈值时，阻止该行业新开仓/加仓
+      case 'barra_exposure': {
+        if (order.direction !== 'long') break; // 只限制买入
+
+        const orderIndustry = this.industryMap.get(order.code);
+        if (!orderIndustry) break; // 无行业数据则不限制
+
+        const totalAssets = this.account.totalAssets || 1;
+        const orderValue = order.price * order.volume;
+
+        // 计算含本单后各行业权重
+        const industryValues: Record<string, number> = {};
+        for (const pos of this.account.positions) {
+          const ind = this.industryMap.get(pos.code) || '未知';
+          industryValues[ind] = (industryValues[ind] || 0) + pos.marketValue;
+        }
+        industryValues[orderIndustry] = (industryValues[orderIndustry] || 0) + orderValue;
+
+        // 找出超限行业
+        for (const [ind, val] of Object.entries(industryValues)) {
+          const weightPct = (val / totalAssets) * 100;
+          if (weightPct > rule.threshold) {
+            return {
+              allowed: false,
+              reason: `Barra行业暴露: ${ind} 占 ${(weightPct).toFixed(1)}%（阈值${(rule.threshold).toFixed(0)}%），拒绝开仓 ${order.code}`
+            };
+          }
+        }
+        break;
+      }
     }
 
     return { allowed: true };
+  }
+
+  private getRiskLevel(): string {
+    if (this.portfolioRiskScore >= 75) return 'critical';
+    if (this.portfolioRiskScore >= 50) return 'high';
+    if (this.portfolioRiskScore >= 25) return 'medium';
+    return 'low';
   }
 
   private addEvent(event: RiskEvent): void {
@@ -337,7 +461,7 @@ export class PositionManager {
   }
 
   /** 开仓（buyDate: 首次买入日期 YYYYMMDD，Bug2 fix） */
-  openPosition(code: string, volume: number, price: number, direction: 'long' | 'short', buyDate?: string): void {
+  openPosition(code: string, volume: number, price: number, direction: 'long' | 'short', buyDate?: string, factorContributions?: Record<string, number>): void {
     const existing = this.positions.get(code);
 
     if (existing) {
@@ -348,6 +472,18 @@ export class PositionManager {
       existing.currentPrice = price;
       existing.marketValue = totalVolume * price;
       existing.unrealizedPnL = (price - existing.avgCost) * totalVolume;
+      // N-P0-2: 加仓时更新因子贡献（加权平均）
+      if (factorContributions && existing.factorContributions) {
+        const oldWeight = existing.volume - volume;
+        const newWeight = volume;
+        const totalW = oldWeight + newWeight;
+        for (const [k, v] of Object.entries(factorContributions)) {
+          const oldV = existing.factorContributions[k] || 0;
+          existing.factorContributions[k] = (oldV * oldWeight + v * newWeight) / totalW;
+        }
+      } else if (factorContributions) {
+        existing.factorContributions = { ...factorContributions };
+      }
     } else {
       // Bug2 fix: 新仓时记录买入日期，用于 T+1 跨日判断
       if (buyDate) {
@@ -361,8 +497,17 @@ export class PositionManager {
         currentPrice: price,
         marketValue: volume * price,
         unrealizedPnL: 0,
-        realizedPnL: 0
+        realizedPnL: 0,
+        ...(factorContributions ? { factorContributions: { ...factorContributions } } : {}),
       });
+    }
+  }
+
+  /** N-P0-2: 设置持仓的因子贡献 */
+  setFactorContributions(code: string, contributions: Record<string, number>): void {
+    const position = this.positions.get(code);
+    if (position) {
+      position.factorContributions = { ...contributions };
     }
   }
 

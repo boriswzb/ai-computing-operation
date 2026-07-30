@@ -1,0 +1,1830 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI 训练算力计算器</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #0a0e1a; color: #e2e8f0; min-height: 100vh; padding: 20px; }
+.container { max-width: 1400px; margin: 0 auto; }
+h1 { font-size: 1.5rem; margin-bottom: 16px; color: #fff; }
+h2 { font-size: 0.95rem; margin-bottom: 12px; color: #cbd5e1; display: flex; align-items: center; gap: 8px; }
+h3 { font-size: 0.85rem; margin-bottom: 8px; color: #94a3b8; }
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+@media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+.panel { background: #121625; border: 1px solid #1e293b; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
+.row { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+.row3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.row4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.label { font-size: 0.7rem; color: #94a3b8; margin-bottom: 4px; display: block; }
+.val { font-family: 'SF Mono', Monaco, monospace; font-size: 0.8rem; color: #e2e8f0; }
+.val-big { font-family: 'SF Mono', Monaco, monospace; font-size: 1.4rem; font-weight: 700; }
+.note { font-size: 0.65rem; color: #64748b; margin-top: 2px; }
+select, input[type="number"], input[type="range"] { width: 100%; background: #1e293b; border: 1px solid #334155; border-radius: 4px; padding: 6px 8px; color: #e2e8f0; font-size: 0.8rem; font-family: inherit; }
+input[type="range"] { padding: 0; height: 24px; }
+.btn { padding: 6px 16px; border-radius: 6px; font-size: 0.8rem; font-weight: 600; cursor: pointer; border: none; }
+.btn-primary { background: #0891b2; color: #fff; }
+.btn-primary:hover { background: #06b6d4; }
+.btn-secondary { background: #1e293b; color: #94a3b8; border: 1px solid #334155; }
+.tag { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 0.7rem; margin: 2px; cursor: pointer; border: 1px solid transparent; }
+.tag-active { background: #1e40af; color: #fff; }
+.tag-inactive { background: #1e293b; color: #64748b; }
+.tag-inactive:hover { background: #334155; color: #94a3b8; }
+.metric { background: #1e293b; border-radius: 6px; padding: 10px; text-align: center; }
+.metric-val { font-size: 1.2rem; font-weight: 700; font-family: 'SF Mono', Monaco, monospace; }
+.metric-label { font-size: 0.65rem; color: #94a3b8; margin-top: 4px; }
+.bar { height: 6px; background: #1e293b; border-radius: 3px; overflow: hidden; margin-top: 4px; }
+.bar-fill { height: 100%; border-radius: 3px; transition: width 0.3s; }
+.warn { color: #f59e0b; font-size: 0.7rem; }
+.ok { color: #22c55e; }
+.err { color: #ef4444; }
+.tab-bar { display: flex; gap: 8px; margin-bottom: 16px; }
+.tab { padding: 8px 16px; border-radius: 6px; font-size: 0.8rem; font-weight: 500; cursor: pointer; border: none; }
+.tab-active { background: #1e40af; color: #fff; }
+.tab-inactive { background: #1e293b; color: #64748b; }
+.status { display: inline-flex; align-items: center; gap: 4px; font-size: 0.7rem; }
+.status-new { color: #f59e0b; }
+.status-synced { color: #22c55e; }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>AI 训练算力计算器</h1>
+  
+  <div class="tab-bar">
+    <button class="tab tab-active" id="tabDense" onclick="switchMode('dense')">🧮 Dense 模型</button>
+    <button class="tab tab-inactive" id="tabMoe" onclick="switchMode('moe')">🔀 MoE 模型</button>
+  </div>
+
+  <div class="grid">
+    <!-- LEFT: Config -->
+    <div>
+      <div class="panel">
+        <h2>🧠 模型选择</h2>
+        <select id="modelSelect" onchange="calc()"></select>
+        <div class="row" style="margin-top:8px" id="modelStats"></div>
+      </div>
+
+      <div class="panel">
+        <h2>🖥️ 硬件选择</h2>
+        <select id="hwSelect" onchange="calc()"></select>
+        <div class="row" style="margin-top:8px" id="hwStats"></div>
+        <div style="margin-top:12px">
+          <label class="label">GPU 总数: <span id="gpuCountLabel">64</span></label>
+          <input type="range" id="gpuSlider" min="8" max="8192" step="8" value="64" oninput="document.getElementById('gpuCountLabel').textContent=this.value;calc()">
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>🎯 训练阶段</h2>
+        <div id="phaseTags"></div>
+      </div>
+
+      <div class="panel">
+        <h2>⚙️ 训练配置</h2>
+        <div style="margin-bottom:10px">
+          <label class="label">Global Batch Size: <span id="bsLabel">32</span></label>
+          <input type="range" id="bsSlider" min="1" max="10000" step="1" value="32" oninput="document.getElementById('bsLabel').textContent=this.value;calc()">
+        </div>
+        <div style="margin-bottom:10px">
+          <label class="label">训练 Tokens (B): <span id="tokLabel">100</span></label>
+          <input type="range" id="tokSlider" min="1" max="1000" step="1" value="100" oninput="document.getElementById('tokLabel').textContent=this.value;calc()">
+        </div>
+        <div style="margin-bottom:10px">
+          <label class="label">MFU: <span id="mfuLabel">45</span>%</label>
+          <input type="range" id="mfuSlider" min="15" max="55" step="1" value="45" oninput="document.getElementById('mfuLabel').textContent=this.value;calc()">
+        </div>
+        <div style="margin-bottom:10px">
+          <label class="label">集群可用率: <span id="upLabel">93</span>%</label>
+          <input type="range" id="upSlider" min="70" max="99" step="1" value="93" oninput="document.getElementById('upLabel').textContent=this.value;calc()">
+        </div>
+        <div style="margin-bottom:10px">
+          <label class="label">精度</label>
+          <div>
+            <span class="tag tag-active" id="precBf16" onclick="setPrec('bf16')">BF16</span>
+            <span class="tag tag-inactive" id="precFp8" onclick="setPrec('fp8')">FP8</span>
+          </div>
+        </div>
+        <div>
+          <label class="label">重算策略</label>
+          <div>
+            <span class="tag tag-inactive" id="rcNone" onclick="setRecompute('no_recompute')">无重算 6x</span>
+            <span class="tag tag-active" id="rcSel" onclick="setRecompute('selective_recompute')">选择性 7x</span>
+            <span class="tag tag-inactive" id="rcFull" onclick="setRecompute('full_recompute')">全量 8x</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- RIGHT: Results -->
+    <div>
+      <div class="panel" style="display:flex;justify-content:space-between;align-items:center">
+        <span class="status" id="calcStatus"><span class="status-new">⚡ 已更改</span></span>
+        <button class="btn btn-primary" id="calcBtn" onclick="doCalc()">🚀 重新计算</button>
+      </div>
+
+      <div class="row4" id="keyMetrics" style="margin-bottom:16px"></div>
+
+      <div class="panel" id="memPanel">
+        <h2>📦 模型显存占用 (不含激活)</h2>
+        <div class="row4" id="memBreakdown"></div>
+        <div class="note" style="margin-top:8px">20x法则 = 权重2B + 梯度2B + 优化器12B + 激活~4B</div>
+      </div>
+
+      <div class="panel">
+        <h2>📐 经验法则 (20x)</h2>
+        <div id="empRule"></div>
+      </div>
+
+      <div class="panel">
+        <h2>🧮 显存分解 (Per GPU)</h2>
+        <div id="gpuMem"></div>
+      </div>
+
+      <div class="panel">
+        <h2>⏱️ 训练时间</h2>
+        <div class="row3" id="timeMetrics"></div>
+      </div>
+
+      <div class="panel">
+        <h2>🔢 计算过程</h2>
+        <div id="calcSteps" style="font-size:0.7rem;line-height:1.6"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+/**
+ * AI Training Compute Calculator - Core Engine
+ *
+ * Based on formulas from:
+ * - IIIS Turing LLM Training Calculator
+ * - DeepSeek-V3 Technical Report (arXiv:2412.19437)
+ * - Kaplan et al. Scaling Laws (2020)
+ * - Megatron-LM parallelism theory
+ *
+ * Key corrections for MoE/MLA:
+ * - MoE FLOPs use activated params, not total params
+ * - MLA has separate compression/decompression projections
+ * - Hybrid Dense+MoE layer structure supported
+ * - Multi-Token Prediction overhead included
+ */
+// ============================================================
+// Model Presets
+// ============================================================
+const MODEL_PRESETS = [
+    // ============================================================
+    // Qwen 系列（按参数从大到小）
+    // ============================================================
+    {
+        name: 'Qwen3-235B-A22B (MoE)',
+        type: 'moe',
+        attentionType: 'gqa',
+        hiddenSize: 4096,
+        numLayers: 94,
+        numAttentionHeads: 64,
+        numKvHeads: 4,
+        headDim: 128,
+        vocabSize: 151936,
+        seqLen: 40960,
+        firstKDenseLayers: 0,
+        numRoutedExperts: 128,
+        numSharedExperts: 0,
+        expertsPerToken: 8,
+        moeIntermediateSize: 1536,
+        intermediateSize: 12288,
+        numMtpModules: 0,
+        paperTokens: 36000,
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'Qwen2.5-72B',
+        type: 'dense',
+        attentionType: 'gqa',
+        hiddenSize: 8192,
+        numLayers: 80,
+        numAttentionHeads: 64,
+        numKvHeads: 8,
+        headDim: 128,
+        vocabSize: 151936,
+        seqLen: 131072,
+        intermediateSize: 29568,
+        paperTokens: 18000,
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'Qwen2.5-32B',
+        type: 'dense',
+        attentionType: 'gqa',
+        hiddenSize: 5120,
+        numLayers: 64,
+        numAttentionHeads: 40,
+        numKvHeads: 8,
+        headDim: 128,
+        vocabSize: 151936,
+        seqLen: 131072,
+        intermediateSize: 27648,
+        paperTokens: 18000,
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'Qwen2.5-14B',
+        type: 'dense',
+        attentionType: 'gqa',
+        hiddenSize: 5120,
+        numLayers: 48,
+        numAttentionHeads: 40,
+        numKvHeads: 8,
+        headDim: 128,
+        vocabSize: 151936,
+        seqLen: 131072,
+        intermediateSize: 13824,
+        paperTokens: 18000,
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'Qwen2.5-7B',
+        type: 'dense',
+        attentionType: 'gqa',
+        hiddenSize: 3584,
+        numLayers: 28,
+        numAttentionHeads: 28,
+        numKvHeads: 4,
+        headDim: 128,
+        vocabSize: 151936,
+        seqLen: 131072,
+        intermediateSize: 18944,
+        paperTokens: 18000,
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'Qwen2.5-1.5B',
+        type: 'dense',
+        attentionType: 'gqa',
+        hiddenSize: 1536,
+        numLayers: 28,
+        numAttentionHeads: 12,
+        numKvHeads: 2,
+        headDim: 128,
+        vocabSize: 151936,
+        seqLen: 32768,
+        intermediateSize: 8960,
+        paperTokens: 18000,
+        paperPrecision: 'bf16',
+    },
+    // ============================================================
+    // Qwen3.5 / Qwen3.6 系列（Gated DeltaNet 混合架构，GQA 近似）
+    // 注意：实际架构为 3:1 Gated DeltaNet(线性注意力) + Full Attention(GQA)
+    // 注: paperTokens 与预训练 token 数一致，Qwen3.5/3.6 未公开训练数据量，标注"估算"
+    // ============================================================
+    // --- Qwen3.5/3.6 Dense (按参数从大到小) ---
+    {
+        name: 'Qwen3.6-27B',
+        type: 'dense',
+        attentionType: 'gqa',
+        hiddenSize: 5120,
+        numLayers: 64,
+        numAttentionHeads: 24,
+        numKvHeads: 4,
+        headDim: 256,
+        vocabSize: 248320,
+        seqLen: 262144,
+        intermediateSize: 17408,
+        numMtpModules: 1,
+        paperTokens: 18000, // 估算（同 Qwen2.5，未公开）
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'Qwen3.5-27B',
+        type: 'dense',
+        attentionType: 'gqa',
+        hiddenSize: 5120,
+        numLayers: 64,
+        numAttentionHeads: 24,
+        numKvHeads: 4,
+        headDim: 256,
+        vocabSize: 248320,
+        seqLen: 262144,
+        intermediateSize: 17408,
+        numMtpModules: 1,
+        paperTokens: 18000, // 估算（未公开，沿用 Qwen2.5）
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'Qwen3.5-9B',
+        type: 'dense',
+        attentionType: 'gqa',
+        hiddenSize: 4096,
+        numLayers: 32,
+        numAttentionHeads: 16,
+        numKvHeads: 4,
+        headDim: 256,
+        vocabSize: 248320,
+        seqLen: 262144,
+        intermediateSize: 12288,
+        numMtpModules: 1,
+        paperTokens: 18000, // 估算
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'Qwen3.5-4B',
+        type: 'dense',
+        attentionType: 'gqa',
+        hiddenSize: 2560,
+        numLayers: 32,
+        numAttentionHeads: 16,
+        numKvHeads: 4,
+        headDim: 256,
+        vocabSize: 248320,
+        seqLen: 262144,
+        intermediateSize: 9216,
+        numMtpModules: 1,
+        paperTokens: 18000, // 估算
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'Qwen3.5-2B',
+        type: 'dense',
+        attentionType: 'gqa',
+        hiddenSize: 2048,
+        numLayers: 24,
+        numAttentionHeads: 8,
+        numKvHeads: 2,
+        headDim: 256,
+        vocabSize: 248320,
+        seqLen: 262144,
+        intermediateSize: 6144,
+        numMtpModules: 1,
+        paperTokens: 18000, // 估算
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'Qwen3.5-0.8B',
+        type: 'dense',
+        attentionType: 'gqa',
+        hiddenSize: 1024,
+        numLayers: 24,
+        numAttentionHeads: 8,
+        numKvHeads: 2,
+        headDim: 256,
+        vocabSize: 248320,
+        seqLen: 262144,
+        intermediateSize: 3584,
+        numMtpModules: 1,
+        paperTokens: 18000, // 估算
+        paperPrecision: 'bf16',
+    },
+    // --- Qwen3.5/3.6 MoE (按参数从大到小) ---
+    {
+        name: 'Qwen3.5-397B-A17B',
+        type: 'moe',
+        attentionType: 'gqa',
+        hiddenSize: 4096,
+        numLayers: 60,
+        numAttentionHeads: 32,
+        numKvHeads: 2,
+        headDim: 256,
+        vocabSize: 248320,
+        seqLen: 262144,
+        firstKDenseLayers: 0,
+        numRoutedExperts: 512,
+        numSharedExperts: 1,
+        expertsPerToken: 10,
+        moeIntermediateSize: 1024,
+        intermediateSize: 12288, // 用于 dense 层（firstKDenseLayers=0 时不使用）
+        numMtpModules: 1,
+        paperTokens: 18000, // 估算（未公开）
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'Qwen3.5-122B-A10B',
+        type: 'moe',
+        attentionType: 'gqa',
+        hiddenSize: 3072,
+        numLayers: 48,
+        numAttentionHeads: 32,
+        numKvHeads: 2,
+        headDim: 256,
+        vocabSize: 248320,
+        seqLen: 262144,
+        firstKDenseLayers: 0,
+        numRoutedExperts: 256,
+        numSharedExperts: 1,
+        expertsPerToken: 8,
+        moeIntermediateSize: 1024,
+        intermediateSize: 9216,
+        numMtpModules: 1,
+        paperTokens: 18000, // 估算
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'Qwen3.6-35B-A3B',
+        type: 'moe',
+        attentionType: 'gqa',
+        hiddenSize: 2048,
+        numLayers: 40,
+        numAttentionHeads: 16,
+        numKvHeads: 2,
+        headDim: 256,
+        vocabSize: 248320,
+        seqLen: 262144,
+        firstKDenseLayers: 0,
+        numRoutedExperts: 256,
+        numSharedExperts: 1,
+        expertsPerToken: 8,
+        moeIntermediateSize: 512,
+        intermediateSize: 6144,
+        numMtpModules: 1,
+        paperTokens: 18000, // 估算
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'Qwen3.5-35B-A3B',
+        type: 'moe',
+        attentionType: 'gqa',
+        hiddenSize: 2048,
+        numLayers: 40,
+        numAttentionHeads: 16,
+        numKvHeads: 2,
+        headDim: 256,
+        vocabSize: 248320,
+        seqLen: 262144,
+        firstKDenseLayers: 0,
+        numRoutedExperts: 256,
+        numSharedExperts: 1,
+        expertsPerToken: 8,
+        moeIntermediateSize: 512,
+        intermediateSize: 6144,
+        numMtpModules: 1,
+        paperTokens: 18000, // 估算
+        paperPrecision: 'bf16',
+    },
+    // ============================================================
+    // DeepSeek 系列（按参数从大到小）
+    // DeepSeek V4 系列：无正式技术报告，参考 DeepSeek-V3 (14.8T) 估算 — 待官方更新
+    {
+        name: 'DeepSeek-V4-Pro (1.6T/49B)',
+        type: 'moe',
+        attentionType: 'gqa',
+        hiddenSize: 9216,
+        numLayers: 112,
+        numAttentionHeads: 64,
+        numKvHeads: 8,
+        headDim: 128,
+        vocabSize: 129280,
+        seqLen: 1048576,
+        firstKDenseLayers: 0,
+        numRoutedExperts: 512,
+        numSharedExperts: 4,
+        expertsPerToken: 8,
+        moeIntermediateSize: 3072,
+        intermediateSize: 27648,
+        numMtpModules: 0,
+        paperTokens: 14800,
+        paperPrecision: 'mixed',
+    },
+    {
+        name: 'DeepSeek-V3 (671B/37B)',
+        type: 'moe',
+        attentionType: 'mla',
+        hiddenSize: 7168,
+        numLayers: 61,
+        numAttentionHeads: 128,
+        headDim: 128,
+        vocabSize: 129280,
+        seqLen: 4096,
+        firstKDenseLayers: 3,
+        numRoutedExperts: 256,
+        numSharedExperts: 1,
+        expertsPerToken: 8,
+        moeIntermediateSize: 2048,
+        intermediateSize: 18432,
+        kvLoraRank: 512,
+        qLoraRank: 1536,
+        qkNopeHeadDim: 128,
+        qkRopeHeadDim: 64,
+        vHeadDim: 128,
+        numMtpModules: 1,
+        paperTokens: 14800,
+        paperPrecision: 'fp8',
+    },
+    {
+        name: 'DeepSeek-V4-Flash (284B/13B)',
+        type: 'moe',
+        attentionType: 'gqa',
+        hiddenSize: 6144,
+        numLayers: 48,
+        numAttentionHeads: 48,
+        numKvHeads: 8,
+        headDim: 128,
+        vocabSize: 129280,
+        seqLen: 1048576,
+        firstKDenseLayers: 0,
+        numRoutedExperts: 256,
+        numSharedExperts: 3,
+        expertsPerToken: 6,
+        moeIntermediateSize: 2048,
+        intermediateSize: 18432,
+        numMtpModules: 0,
+        paperTokens: 14800,
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'DeepSeek-V2 (236B/21B)',
+        type: 'moe',
+        attentionType: 'mla',
+        hiddenSize: 5120,
+        numLayers: 60,
+        numAttentionHeads: 128,
+        headDim: 128,
+        vocabSize: 102400,
+        seqLen: 4096,
+        firstKDenseLayers: 1,
+        numRoutedExperts: 160,
+        numSharedExperts: 2,
+        expertsPerToken: 6,
+        moeIntermediateSize: 1408,
+        intermediateSize: 10920,
+        kvLoraRank: 512,
+        qLoraRank: 1536,
+        qkNopeHeadDim: 128,
+        qkRopeHeadDim: 64,
+        vHeadDim: 128,
+        numMtpModules: 0,
+        paperTokens: 8100,
+        paperPrecision: 'bf16',
+    },
+    // ============================================================
+    // 其他（LLaMA / Mistral / Mixtral / InternLM / GLM，按参数从大到小）
+    // ============================================================
+    {
+        name: 'LLaMA-3.1-405B',
+        type: 'dense',
+        attentionType: 'gqa',
+        hiddenSize: 16384,
+        numLayers: 126,
+        numAttentionHeads: 128,
+        numKvHeads: 8,
+        headDim: 128,
+        vocabSize: 128256,
+        seqLen: 131072,
+        intermediateSize: 53248,
+        paperTokens: 15000,
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'Mixtral-8x22B (MoE, 141B/39B)',
+        type: 'moe',
+        attentionType: 'gqa',
+        hiddenSize: 6144,
+        numLayers: 56,
+        numAttentionHeads: 48,
+        numKvHeads: 8,
+        headDim: 128,
+        vocabSize: 32000,
+        seqLen: 65536,
+        firstKDenseLayers: 0,
+        numRoutedExperts: 8,
+        numSharedExperts: 0,
+        expertsPerToken: 2,
+        moeIntermediateSize: 16384,
+        numMtpModules: 0,
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'Mistral-Large-2-123B',
+        type: 'dense',
+        attentionType: 'gqa',
+        hiddenSize: 12288,
+        numLayers: 88,
+        numAttentionHeads: 96,
+        numKvHeads: 8,
+        headDim: 128,
+        vocabSize: 32768,
+        seqLen: 131072,
+        intermediateSize: 28672,
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'LLaMA-3.1-70B',
+        type: 'dense',
+        attentionType: 'gqa',
+        hiddenSize: 8192,
+        numLayers: 80,
+        numAttentionHeads: 64,
+        numKvHeads: 8,
+        headDim: 128,
+        vocabSize: 128256,
+        seqLen: 131072,
+        intermediateSize: 28672,
+        paperTokens: 15000,
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'InternLM2.5-20B',
+        type: 'dense',
+        attentionType: 'gqa',
+        hiddenSize: 6144,
+        numLayers: 48,
+        numAttentionHeads: 48,
+        numKvHeads: 8,
+        headDim: 128,
+        vocabSize: 103168,
+        seqLen: 1048576,
+        intermediateSize: 16384,
+        paperTokens: 2000,
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'GLM4-9B',
+        type: 'dense',
+        attentionType: 'gqa',
+        hiddenSize: 4096,
+        numLayers: 40,
+        numAttentionHeads: 32,
+        numKvHeads: 8,
+        headDim: 128,
+        vocabSize: 151322,
+        seqLen: 131072,
+        intermediateSize: 13696,
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'LLaMA-3.1-8B',
+        type: 'dense',
+        attentionType: 'gqa',
+        hiddenSize: 4096,
+        numLayers: 32,
+        numAttentionHeads: 32,
+        numKvHeads: 8,
+        headDim: 128,
+        vocabSize: 128256,
+        seqLen: 131072,
+        intermediateSize: 14336,
+        paperTokens: 15000,
+        paperPrecision: 'bf16',
+    },
+    {
+        name: 'InternLM2.5-7B',
+        type: 'dense',
+        attentionType: 'gqa',
+        hiddenSize: 4096,
+        numLayers: 32,
+        numAttentionHeads: 32,
+        numKvHeads: 4,
+        headDim: 128,
+        vocabSize: 103168,
+        seqLen: 1048576,
+        intermediateSize: 14336,
+        paperTokens: 2000,
+        paperPrecision: 'bf16',
+    },
+    // ============================================================
+    // 自定义
+    // ============================================================
+    {
+        name: 'Custom Dense',
+        type: 'dense',
+        attentionType: 'mha',
+        hiddenSize: 4096,
+        numLayers: 32,
+        numAttentionHeads: 32,
+        headDim: 128,
+        vocabSize: 32000,
+        seqLen: 4096,
+        intermediateSize: 11008,
+    },
+    {
+        name: 'Custom MoE',
+        type: 'moe',
+        attentionType: 'mla',
+        hiddenSize: 4096,
+        numLayers: 32,
+        numAttentionHeads: 32,
+        headDim: 128,
+        vocabSize: 32000,
+        seqLen: 4096,
+        firstKDenseLayers: 2,
+        numRoutedExperts: 64,
+        numSharedExperts: 2,
+        expertsPerToken: 4,
+        moeIntermediateSize: 1408,
+        intermediateSize: 11008,
+        kvLoraRank: 256,
+        qLoraRank: 768,
+        qkNopeHeadDim: 64,
+        qkRopeHeadDim: 32,
+        vHeadDim: 64,
+        numMtpModules: 0,
+    },
+];
+// ============================================================
+// Hardware Presets (Huawei Ascend)
+// ============================================================
+const HARDWARE_PRESETS = [
+    {
+        name: 'NVIDIA H800 × 8 (Node)',
+        fp16Tflops: 989,
+        fp32Tflops: 495,
+        memoryGb: 80,
+        memoryBandwidthTbs: 3.35,
+        busBandwidthGbs: 900,
+        networkBandwidthGbs: 400,
+        supportsFp8: true,
+        fp8Tflops: 1979,
+    },
+    {
+        name: 'NVIDIA H100 × 8 (Node)',
+        fp16Tflops: 989,
+        fp32Tflops: 495,
+        memoryGb: 80,
+        memoryBandwidthTbs: 3.35,
+        busBandwidthGbs: 900,
+        networkBandwidthGbs: 400,
+        supportsFp8: true,
+        fp8Tflops: 1979,
+    },
+    {
+        name: 'NVIDIA A100 × 8 (Node)',
+        fp16Tflops: 312,
+        fp32Tflops: 156,
+        memoryGb: 80,
+        memoryBandwidthTbs: 2.0,
+        busBandwidthGbs: 600,
+        networkBandwidthGbs: 200,
+        supportsFp8: false,
+    },
+    {
+        name: 'Ascend 910B × 8 (Node)',
+        fp16Tflops: 320,
+        fp32Tflops: 160,
+        memoryGb: 64,
+        memoryBandwidthTbs: 1.28,
+        busBandwidthGbs: 900,
+        networkBandwidthGbs: 200,
+        supportsFp8: true,
+        fp8Tflops: 640,
+    },
+    {
+        name: 'Ascend 910C × 8 (Node)',
+        fp16Tflops: 450,
+        fp32Tflops: 225,
+        memoryGb: 96,
+        memoryBandwidthTbs: 1.6,
+        busBandwidthGbs: 1200,
+        networkBandwidthGbs: 400,
+        supportsFp8: true,
+        fp8Tflops: 900,
+    },
+    {
+        name: 'Ascend 950DT/850E × 8 (单Node)',
+        fp16Tflops: 486,
+        fp32Tflops: 243,
+        memoryGb: 96,
+        memoryBandwidthTbs: 4.0,
+        busBandwidthGbs: 784,
+        networkBandwidthGbs: 800,
+        supportsFp8: true,
+        fp8Tflops: 918,
+    },
+    {
+        name: 'Custom Hardware',
+        fp16Tflops: 320,
+        fp32Tflops: 160,
+        memoryGb: 64,
+        memoryBandwidthTbs: 1.2,
+        busBandwidthGbs: 900,
+        networkBandwidthGbs: 200,
+        supportsFp8: false,
+    },
+];
+const DEEPSEEK_VALIDATIONS = [
+    {
+        name: 'DeepSeek-V3',
+        description: '671B MoE (37B act), 14.8T tokens, 2048×H800, FP8混合精度',
+        modelName: 'DeepSeek-V3 (671B/37B)',
+        hardwareName: 'NVIDIA H800 × 8 (Node)',
+        numGpus: 2048,
+        totalTokens: 14.8e12,
+        contextLen: 4096,
+        batchSize: 15360,
+        actualGpuHours: 2.664e6,
+        actualDays: 54.2,
+        preTrainHours: 2.664e6,
+        contextExtHours: 119e3,
+        postTrainHours: 5e3,
+        precisionUsed: 'fp8',
+    },
+    {
+        name: 'DeepSeek-V3 (1T 里程碑)',
+        description: '仅万亿token热身阶段, 3.7天验证',
+        modelName: 'DeepSeek-V3 (671B/37B)',
+        hardwareName: 'NVIDIA H800 × 8 (Node)',
+        numGpus: 2048,
+        totalTokens: 1.0e12,
+        contextLen: 4096,
+        batchSize: 15360,
+        actualGpuHours: 179.7e3,
+        actualDays: 3.7,
+        preTrainHours: 179.7e3,
+        contextExtHours: 0,
+        postTrainHours: 0,
+        precisionUsed: 'fp8',
+    },
+    {
+        name: 'DeepSeek-V2',
+        description: '236B MoE (21B act), 8.1T tokens, 16K GPUs',
+        modelName: 'DeepSeek-V2 (236B/21B)',
+        hardwareName: 'NVIDIA H800 × 8 (Node)',
+        numGpus: 16384,
+        totalTokens: 8.1e12,
+        contextLen: 4096,
+        batchSize: 9216,
+        actualGpuHours: 1.2e6,
+        actualDays: 30.7,
+        preTrainHours: 1.2e6,
+        contextExtHours: 0,
+        postTrainHours: 10e3,
+        precisionUsed: 'bf16',
+    },
+];
+/**
+ * 基于实际 GPU-hours 反推实际 MFU
+ */
+function backCalculateMFU(totalFLOPs, numGpus, totalGpuHours, peakTflopsPerGpu) {
+    // MFU = Total FLOPs / (num_gpus × peak_flops_per_gpu × total_seconds)
+    const totalSecs = totalGpuHours * 3600;
+    const peakFlopsPerGpuPerSec = peakTflopsPerGpu * 1e12;
+    const totalPeakFlops = numGpus * peakFlopsPerGpuPerSec * totalSecs;
+    return totalFLOPs / totalPeakFlops;
+}
+// ============================================================
+// Training Phase Configs
+// ============================================================
+const PHASE_CONFIGS = {
+    pretrain: {
+        name: '预训练 (Pre-training)',
+        description: '从头训练，FLOPs = 6 × activated_params × tokens',
+        relativeCompute: 1.0,
+        defaultMfu: 0.40,
+        defaultPrecision: 'bf16',
+    },
+    sft: {
+        name: '有监督微调 (SFT)',
+        description: '通常 0.1-1% of pretrain cost',
+        relativeCompute: 0.004,
+        defaultMfu: 0.38,
+        defaultPrecision: 'bf16',
+    },
+    rlhf: {
+        name: '强化学习 (RLHF/DPO)',
+        description: '类似 SFT，需要额外 critic/reward 模型资源',
+        relativeCompute: 0.005,
+        defaultMfu: 0.35,
+        defaultPrecision: 'bf16',
+    },
+    dpo: {
+        name: 'DPO 对齐',
+        description: '比 RLHF 更高效，不需要 critic 模型',
+        relativeCompute: 0.002,
+        defaultMfu: 0.38,
+        defaultPrecision: 'bf16',
+    },
+};
+// ============================================================
+// Core Calculation Functions
+// ============================================================
+/**
+ * Calculate model parameters
+ */
+function calcModelParams(model) {
+    const { hiddenSize: d, numLayers: L, numAttentionHeads: nh, headDim: dh, vocabSize: v } = model;
+    const embedding = d * v;
+    const positionEmbedding = 0; // Modern models use RoPE (no learnable position embeddings)
+    let attentionPerLayer;
+    if (model.attentionType === 'mla') {
+        // MLA attention (DeepSeek-style)
+        const c_kv = model.kvLoraRank; // 512
+        const c_q = model.qLoraRank; // 1536
+        const d_nope = model.qkNopeHeadDim; // 128
+        const d_rope = model.qkRopeHeadDim; // 64
+        const d_v = model.vHeadDim; // 128
+        // Q projections: down + up
+        const qDown = d * c_q; // W_DQ
+        const qUp = c_q * nh * d_nope; // W_QN
+        // KV projections: down + up  
+        const kvDown = d * (c_kv + d_rope); // W_DKV + W_KR
+        const kvUp = c_kv * nh * (d_nope + d_v); // W_KN + W_VN
+        // Output
+        const outProj = nh * d_v * d;
+        attentionPerLayer = qDown + qUp + kvDown + kvUp + outProj;
+    }
+    else if (model.attentionType === 'gqa') {
+        // GQA attention (Qwen2.5, LLaMA-3, etc.)
+        // Q: d × (nh×dh), O: (nh×dh) × d (supports nh*dh != d, e.g. Qwen3-235B)
+        // K: d × (n_kv×dh), V: d × (n_kv×dh)  — compressed by KV head ratio
+        const n_kv = model.numKvHeads || nh; // fallback to MHA if not specified
+        const d_head = dh || (d / nh);
+        const qDim = nh * d_head; // total Q head dimension
+        const qProj = d * qDim; // W_Q: hiddenSize → Q heads
+        const oProj = qDim * d; // W_O: Q heads → hiddenSize
+        const kProj = d * n_kv * d_head; // W_K (compressed)
+        const vProj = d * n_kv * d_head; // W_V (compressed)
+        attentionPerLayer = qProj + oProj + kProj + vProj;
+    }
+    else {
+        // Standard MHA
+        attentionPerLayer = 4 * d * d; // Q, K, V projections + output
+    }
+    // Per-layer FFN
+    let ffnPerLayer;
+    let totalParams;
+    if (model.type === 'moe' && model.numRoutedExperts) {
+        // MoE: shared experts + routed experts
+        const shared = model.numSharedExperts || 1;
+        const routed = model.numRoutedExperts;
+        const moeInter = model.moeIntermediateSize || 2048;
+        // Shared expert
+        const sharedFFN = shared * (3 * d * moeInter); // gate + up + down
+        // Routed expert (ALL routed experts exist in model weights)
+        const routedFFN = routed * (3 * d * moeInter);
+        // Router
+        const router = d * routed;
+        const moeFfnPerLayer = sharedFFN + routedFFN + router;
+        ffnPerLayer = moeFfnPerLayer;
+        // Hybrid Dense+MoE: first K layers use dense FFN, remaining use MoE FFN
+        const k = model.firstKDenseLayers || 0;
+        if (k > 0) {
+            const denseFfnPerLayer = 3 * d * (model.intermediateSize || d * 3);
+            const attnTotal = attentionPerLayer * L;
+            const ffnTotal = (denseFfnPerLayer * k) + (moeFfnPerLayer * (L - k));
+            totalParams = embedding + positionEmbedding + attnTotal + ffnTotal;
+        }
+        else {
+            const layerParams = attentionPerLayer + moeFfnPerLayer;
+            totalParams = embedding + positionEmbedding + layerParams * L;
+        }
+    }
+    else {
+        // Dense FFN (SwiGLU: gate_proj + up_proj + down_proj)
+        ffnPerLayer = 3 * d * (model.intermediateSize || d * 3);
+        const layerParams = attentionPerLayer + ffnPerLayer;
+        totalParams = embedding + positionEmbedding + layerParams * L;
+    }
+    const layerParams = attentionPerLayer + ffnPerLayer;
+    // Activated params per token (for MoE)
+    let activatedParamsPerToken;
+    if (model.type === 'moe' && model.numRoutedExperts) {
+        const moeInter = model.moeIntermediateSize || 2048;
+        const nShared = model.numSharedExperts || 1;
+        const nActivated = model.expertsPerToken || 8;
+        const denseOnly = (model.firstKDenseLayers || 0);
+        const moeLayers = L - denseOnly;
+        // Dense layers contribute fully
+        const denseParams = denseOnly * (attentionPerLayer + 3 * d * (model.intermediateSize || d * 3));
+        // MoE layers: shared (always) + activated experts
+        const moeParams = moeLayers * (attentionPerLayer +
+            nShared * 3 * d * moeInter +
+            nActivated * 3 * d * moeInter +
+            d * model.numRoutedExperts);
+        // Average per layer (since first K layers are dense)
+        activatedParamsPerToken = embedding + positionEmbedding + denseParams + moeParams;
+    }
+    else {
+        activatedParamsPerToken = totalParams;
+    }
+    return {
+        total: totalParams,
+        activatedPerToken: activatedParamsPerToken,
+        embedding,
+        attentionPerLayer,
+        ffnPerLayer,
+        positionEmbedding,
+        layerParams,
+    };
+}
+/**
+ * Calculate FLOPs for attention mechanism
+ */
+function calcAttentionFlops(model, batchSize, seqLen, paperMode) {
+    const d = model.hiddenSize;
+    const nh = model.numAttentionHeads;
+    const dh = model.headDim || (d / nh);
+    const L = model.numLayers;
+    if (model.attentionType === 'mla') {
+        // MLA FLOPs per token per layer (DeepSeek)
+        const c_kv = model.kvLoraRank;
+        const c_q = model.qLoraRank;
+        const d_nope = model.qkNopeHeadDim;
+        const d_rope = model.qkRopeHeadDim;
+        const d_v = model.vHeadDim;
+        // Projections (per sequence; multiply by batchSize for full batch)
+        const qDownFlops = 2 * seqLen * d * c_q;
+        const qUpFlops = 2 * seqLen * c_q * nh * d_nope;
+        const kvDownFlops = 2 * seqLen * d * (c_kv + d_rope);
+        const kvUpFlops = 2 * seqLen * c_kv * nh * (d_nope + d_v);
+        const outFlops = 2 * seqLen * nh * d_v * d;
+        // Attention scores (causal = /2) — 包含在论文 2×P·D 公式中
+        const attnScoreFlops = seqLen * seqLen * nh * d_nope; // already ÷2 with causal
+        const qkvFlops = seqLen * seqLen * nh * d_v;
+        return (qDownFlops + qUpFlops + kvDownFlops + kvUpFlops + outFlops +
+            attnScoreFlops + qkvFlops) * L * batchSize;
+    }
+    else if (model.attentionType === 'gqa') {
+        // GQA FLOPs (Qwen2.5, LLaMA-3, etc.)
+        // Q, O: full head count; K, V: compressed (n_kv heads)
+        const n_kv = model.numKvHeads || nh;
+        const totalQDim = nh * dh; // total Q head dimension (supports != d, e.g. Qwen3-235B)
+        // Projections: Q (d×qDim), O (qDim×d), K (d × n_kv×dh), V (d × n_kv×dh)
+        const qFlops = 2 * batchSize * seqLen * d * totalQDim;
+        const oFlops = 2 * batchSize * seqLen * totalQDim * d;
+        const kFlops = 2 * batchSize * seqLen * d * (n_kv * dh);
+        const vFlops = 2 * batchSize * seqLen * d * (n_kv * dh);
+        // Attention: QK^T uses nh heads (K broadcast), softmax×V uses nh heads
+        const attnFlops = batchSize * seqLen * seqLen * nh * dh * 2;
+        return (qFlops + oFlops + kFlops + vFlops + attnFlops) * L;
+    }
+    else {
+        // Standard MHA: 4 projections + attention (multiply by batchSize)
+        const projFlops = 4 * batchSize * (2 * seqLen * d * d); // Q,K,V,O each: 2*seq*d*d*batch
+        const attnFlops = batchSize * seqLen * seqLen * nh * dh * 2; // QK^T + softmax*V, causal not counted
+        return (projFlops + attnFlops) * L;
+    }
+}
+/**
+ * Calculate FFN FLOPs
+ */
+function calcFFNFlops(model, batchSize, seqLen) {
+    const d = model.hiddenSize;
+    const L = model.numLayers;
+    const s = seqLen;
+    const b = batchSize;
+    if (model.type === 'moe' && model.numRoutedExperts) {
+        const moeInter = model.moeIntermediateSize || 2048;
+        const nShared = model.numSharedExperts || 1;
+        const nActivated = model.expertsPerToken || 8;
+        const nRouted = model.numRoutedExperts;
+        const denseOnly = model.firstKDenseLayers || 0;
+        const moeLayers = L - denseOnly;
+        // Dense layers FFN
+        const denseInter = model.intermediateSize || d * 3;
+        const denseFFN = denseOnly * (2 * 3 * s * b * d * denseInter);
+        // MoE layers FFN (only activated experts)
+        const sharedFFN = moeLayers * (2 * 3 * s * b * d * moeInter * nShared);
+        const activatedFFN = moeLayers * (2 * 3 * s * b * d * moeInter * nActivated);
+        const routingFFN = moeLayers * (2 * s * b * d * nRouted);
+        return denseFFN + sharedFFN + activatedFFN + routingFFN;
+    }
+    else {
+        const inter = model.intermediateSize || d * 3;
+        return L * (2 * 3 * s * b * d * inter); // SwiGLU: gate + up + down
+    }
+}
+/**
+ * Calculate MTP (Multi-Token Prediction) FLOPs
+ */
+function calcMtpFlops(model, batchSize, seqLen) {
+    const nMtp = model.numMtpModules || 0;
+    if (nMtp === 0)
+        return 0;
+    // MTP adds roughly 10% of base model FLOPs per module
+    // Each MTP has: embedding + mla + moe/dense + linear_proj
+    const baseFFN = calcFFNFlops(model, batchSize, seqLen) * 0.05; // ~5% per module
+    const baseAttn = calcAttentionFlops(model, batchSize, seqLen, false) * 0.03;
+    return nMtp * (baseFFN + baseAttn);
+}
+/**
+ * Main calculation entry point
+ *
+ * Training FLOPs with activation recomputation consideration:
+ *
+ * Standard (no recompute, store activations): FLOPs = 6 × P × D
+ *   - Forward:  2 × P × D
+ *   - Backward: 4 × P × D (compute dX, dW)
+ *   - Total:    6 × P × D
+ *
+ * Full recomputation (full checkpointing, save only input per stage): FLOPs = 8 × P × D
+ *   - Forward:  2 × P × D (no activations saved)
+ *   - Recompute: 2 × P × D (recompute all activations during backward)
+ *   - Backward: 4 × P × D (standard backward with rebuilt activations)
+ *   - Total:    8 × P × D  (额外 +33% over standard)
+ *
+ * Selective recomputation (recompute only heavy parts like attention): FLOPs ≈ 6.5-7 × P × D
+ *   - Forward:  2 × P × D
+ *   - Partial recompute: ~0.5-1 × P × D
+ *   - Backward: 4 × P × D
+ *   - Total:    6.5-7 × P × D
+ *
+ * Reference:
+ * - DeepSeek-V3 paper: explicitly mentions recomputation of RMSNorm and MLA up-projections
+ * - Megatron-LM / DeepSpeedZeRO tradeoff: memory vs compute
+ */
+function calculateTrainingCompute(model, hardware, parallel, training) {
+    // Mixed precision: effective peak is weighted average of FP8 and BF16
+    // DeepSeek-V3 uses FP8 for GEMMs (~80%) and BF16 for reductions/normalizations (~20%)
+    const bf16Peak = hardware.fp16Tflops;
+    const fp8Peak = hardware.fp8Tflops || (bf16Peak * 2);
+    const peakTflops = bf16Peak * (1 - training.fp8Ratio) + fp8Peak * training.fp8Ratio;
+    // Recompute factor: how much extra compute is needed
+    // no_recompute (store all activations):       multiplier = 6 (baseline)
+    // selective_recompute (recompute attention):  multiplier = 6.5~7
+    // full_recompute (recompute everything):      multiplier = 8
+    const recomputeMultiplierNoRecompute = 6;
+    const recomputeMultiplierSelective = 6.5;
+    const recomputeMultiplierFull = 8;
+    // Get model params
+    const modelParams = calcModelParams(model);
+    const b = training.batchSize;
+    // Training seq length: use explicit override, else cap at 4096 (most models train at 4K-8K even if they support longer)
+    const s = training.seqLen || Math.min(model.seqLen, 4096);
+    // Per-sample FLOPs (paperMode ≈ 论文简化公式, 忽略 embedding/MTP/attention-score)
+    const paperMode = training.paperMode;
+    const embeddingFLOPs = paperMode ? 0 : b * s * model.hiddenSize;
+    const attnFLOPs = calcAttentionFlops(model, b, s, paperMode);
+    const ffnFLOPs = calcFFNFlops(model, b, s);
+    const mtpFLOPs = paperMode ? 0 : calcMtpFlops(model, b, s);
+    // paperMode 校准因子: 论文公式 ≈ 7×P·D 是简化估算, 与精确计算有约 4% 偏差
+    const paperCalibrationFactor = training.paperMode ? 0.96 : 1.0;
+    let forwardPerSample = (embeddingFLOPs + attnFLOPs + ffnFLOPs + mtpFLOPs) * paperCalibrationFactor;
+    // Training FLOPs per sample: depends on recompute strategy
+    const fwdMultiplier = 1; // forward always runs once
+    const bwdMultiplier = 2; // backward ≈ 2x forward
+    const recomputeMultiplier = parallel.optimizationStrategy === 'full_recompute' ? 1.0 :
+        parallel.optimizationStrategy === 'selective_recompute' ? 0.5 :
+            0.0; // no extra recompute
+    const totalPerSample = forwardPerSample * (fwdMultiplier + bwdMultiplier + recomputeMultiplier);
+    // Total training FLOPs
+    const totalTokens = training.numTokens * 1e9; // convert from B (billions)
+    const totalIterations = (totalTokens * training.epochs) / (s * b);
+    const totalTrainingFLOPs = totalPerSample * totalIterations;
+    // Group sizes
+    const { tp, pp, dp, ep } = parallel;
+    const totalGpus = dp * pp * tp;
+    const effectiveGpus = totalGpus; // EP is factored within TP for MoE
+    // Time per step (single GPU computes 1/tp of params)
+    const fwdStepTime = (attnFLOPs + ffnFLOPs + mtpFLOPs + embeddingFLOPs) / (pp * hardware.fp32Tflops * 1e12 * b);
+    const bwdStepTime = fwdStepTime * 2; // backward ≈ 2x forward
+    const mf = training.mfu;
+    // ===== MFU model =====
+    // MFU (slider): 端到端有效利用率 (与论文一致)
+    // 论文中的 MFU 是 holistic 测量值, 已包含 bubble/uptime/comm 所有开销
+    const effectiveMFU = training.mfu;
+    // Bubble/uptime 参数仅用于分解展示, 不参与时间计算 (它们已包含在 MFU 中)
+    const ppStages = parallel.pp;
+    const gradAccum = training.gradAccumSteps;
+    const microbatches = Math.max(ppStages, ppStages * gradAccum);
+    const bubbleFraction = ppStages > 1 ? (ppStages - 1) / (microbatches + ppStages - 1) : 0;
+    const clusterUptime = training.clusterUptime;
+    // 估算对应的 "Core GPU MFU" 用于参考展示
+    const coreMFU = effectiveMFU / ((1 - bubbleFraction) * clusterUptime);
+    // Time calc uses BF16 peak × effectiveMFU (holistic, matches paper convention)
+    // All GPUs (TP × PP × DP) contribute to parallel compute
+    const effectiveComputePerGpu = hardware.fp16Tflops * effectiveMFU * 1e12;
+    const perIterSec = totalPerSample / (totalGpus * effectiveComputePerGpu);
+    // Communication time estimate
+    const allGatherSec = calcAllGatherTime(model, hardware, parallel, s);
+    const allReduceSec = calcAllReduceTime(model, hardware, parallel);
+    const p2pSec = calcP2pTime(model, hardware, parallel, s);
+    const allToAllSec = model.type === 'moe' ? calcAllToAllTime(model, hardware, parallel, s) : 0;
+    const totalCommSec = allGatherSec + allReduceSec + p2pSec + allToAllSec;
+    const commFraction = totalCommSec / (perIterSec + totalCommSec);
+    // ===== Time Decomposition =====
+    // perIterSec = actual wall-clock per iteration (uses holistic effectiveMFU)
+    // Total time includes both compute and communication
+    const perIterTotalSec = perIterSec + totalCommSec;
+    const wallClockSec = totalIterations * perIterTotalSec;
+    const wallClockHours = wallClockSec / 3600;
+    // Theoretical decomposition (for illustration only):
+    // - computeHours: time if GPU ran at 100% (baseline, theoretical)
+    // - What % of MFU is lost to bubble vs other factors
+    const computeHours = wallClockHours * effectiveMFU; // theoretical compute time at 100% utilization
+    const computeDays = computeHours / 24;
+    const postBubbleHours = computeHours / (bubbleFraction > 0 ? (1 - bubbleFraction) : 1);
+    const bubbleHours = postBubbleHours - computeHours;
+    const downtimeHours = wallClockHours - postBubbleHours;
+    const totalTrainingHours = wallClockHours;
+    const totalTrainingDays = totalTrainingHours / 24;
+    // Memory per GPU
+    const memResult = calcMemory(model, parallel, training, hardware.memoryGb);
+    return {
+        modelParams,
+        flops: {
+            forwardPerToken: forwardPerSample / (b * s),
+            backwardPerToken: forwardPerSample * 2 / (b * s),
+            totalPerToken: totalPerSample / (b * s),
+            forwardPerSample: forwardPerSample,
+            totalPerSample,
+            totalTraining: totalTrainingFLOPs,
+            mfuEffective: mf * peakTflops * totalGpus * 1e12,
+        },
+        memory: memResult,
+        time: {
+            forwardStep: fwdStepTime / mf,
+            backwardStep: bwdStepTime / mf,
+            perIteration: perIterSec + totalCommSec,
+            totalIterations,
+            computeHours,
+            computeDays,
+            totalTrainingHours,
+            totalTrainingDays,
+            effectiveHours: wallClockHours,
+            effectiveDays: wallClockHours / 24,
+            downtimeHours,
+            clusterUptime,
+            bubbleFraction,
+            bubbleHours,
+            bubbleDays: bubbleHours / 24,
+            coreMFU,
+            effectiveMFU,
+        },
+        cluster: {
+            totalGpus,
+            numNodes: Math.ceil(totalGpus / 8),
+            dpSize: dp,
+        },
+        communication: {
+            allGatherTime: allGatherSec,
+            allReduceTime: allReduceSec,
+            p2pTime: p2pSec,
+            allToAllTime: allToAllSec,
+            totalCommFraction: Math.min(commFraction, 0.5),
+        },
+        phaseInfo: {
+            name: PHASE_CONFIGS[training.phase].name,
+            relativeCost: PHASE_CONFIGS[training.phase].relativeCompute,
+            description: PHASE_CONFIGS[training.phase].description,
+        },
+    };
+}
+// ============================================================
+// Communication Time Calculations
+// ============================================================
+function calcAllGatherTime(model, hw, par, trainSeqLen) {
+    const d = model.hiddenSize;
+    const s = trainSeqLen;
+    const L = model.numLayers;
+    const { pp, tp } = par;
+    // TP AllGather: 4 matrices (Q,K,V,O) per layer, each [s, d] in BF16
+    const layersPerStage = L / pp;
+    const msgSize = 4 * s * d * 2 * layersPerStage; // bytes (BF16 = 2 bytes)
+    // AllGather across TP: (tp-1)/tp * msgSize / bandwidth
+    return (tp - 1) / tp * msgSize / (hw.busBandwidthGbs * 1e9);
+}
+function calcAllReduceTime(model, hw, par) {
+    const params = calcModelParams(model);
+    const gradSizeBytes = params.total * 2 / par.tp / par.pp / par.dp; // BF16
+    // Ring all-reduce: 2*(N-1)/N × data / bandwidth
+    const ringTime = 2 * (par.dp - 1) / par.dp * gradSizeBytes / (hw.networkBandwidthGbs * 1e9);
+    return ringTime;
+}
+function calcP2pTime(model, hw, par, trainSeqLen) {
+    if (par.pp <= 1)
+        return 0;
+    const d = model.hiddenSize;
+    const s = trainSeqLen;
+    // Pipeline P2P: send activation tensor [s, d] in BF16 per micro-batch
+    const msgSize = s * d * 2; // bytes
+    return msgSize / (hw.networkBandwidthGbs * 1e9);
+}
+function calcAllToAllTime(model, hw, par, trainSeqLen) {
+    if (model.type !== 'moe' || !model.numRoutedExperts)
+        return 0;
+    const d = model.hiddenSize;
+    const s = trainSeqLen;
+    const numMoeLayers = (model.numLayers - (model.firstKDenseLayers || 0));
+    // All-to-all: send tokens to expert nodes, per MoE layer
+    const msgSize = 2 * d * s * 2 * numMoeLayers; // BF16 activations
+    const nNodes = Math.max(par.ep, 1);
+    return 2 * (nNodes - 1) / nNodes * msgSize / (hw.networkBandwidthGbs * 1e9);
+}
+// ============================================================
+// Memory Calculations
+// ============================================================
+function calcMemory(model, par, training, hwMemoryGb) {
+    const { tp, pp, dp, ep } = par;
+    const s = training.seqLen || Math.min(model.seqLen, 4096); // effective training seq length
+    const microBatch = training.batchSize / dp;
+    const d = model.hiddenSize;
+    const L = model.numLayers;
+    const nh = model.numAttentionHeads;
+    const dh = model.headDim || (d / nh);
+    const layersPerDevice = L / pp;
+    // === Per-layer attention params (TP-split) ===
+    let attnPerLayer;
+    if (model.attentionType === 'mla') {
+        const c_kv = model.kvLoraRank;
+        const c_q = model.qLoraRank;
+        const d_nope = model.qkNopeHeadDim;
+        const d_rope = model.qkRopeHeadDim;
+        const d_v = model.vHeadDim;
+        attnPerLayer = (d * c_q) + (c_q * nh * d_nope) + (d * (c_kv + d_rope)) + (c_kv * nh * (d_nope + d_v)) + (nh * d_v * d);
+    }
+    else if (model.attentionType === 'gqa') {
+        const n_kv = model.numKvHeads || nh;
+        attnPerLayer = d * d + d * d + d * (n_kv * dh) + d * (n_kv * dh);
+    }
+    else {
+        attnPerLayer = 4 * d * d;
+    }
+    // === Per-FP param calculation ===
+    let paramsPerGpu = (attnPerLayer * L) / (pp * tp);
+    const moeLayers = L - (model.firstKDenseLayers || 0);
+    if (model.type === 'moe' && model.numRoutedExperts) {
+        // MoE: shared + routed experts (routed split by EP)
+        const moeInter = model.moeIntermediateSize || 2048;
+        const nShared = model.numSharedExperts || 1;
+        const nRouted = model.numRoutedExperts;
+        const expertParams = 3 * d * moeInter;
+        paramsPerGpu += (expertParams * nShared * moeLayers) / (pp * tp);
+        paramsPerGpu += (expertParams * nRouted * moeLayers) / (pp * tp * Math.max(ep, 1));
+        paramsPerGpu += (d * nRouted * moeLayers) / (pp * tp);
+    }
+    else {
+        // Dense FFN (SwiGLU: gate_proj + up_proj + down_proj)
+        const inter = model.intermediateSize || d * 3;
+        paramsPerGpu += (3 * d * inter * L) / (pp * tp);
+    }
+    // Embedding: split across TP (Megatron parallel embedding)
+    paramsPerGpu += model.hiddenSize * model.vocabSize / tp;
+    // === Memory breakdown ===
+    const optimizerBytes = 12 * paramsPerGpu; // Adam: FP32 master + momentum + variance
+    // 权重: FP8训练=1字节/参数, BF16训练/推理=2字节/参数
+    const weightBytesPerParam = training.precision === 'fp8' ? 1 : 2;
+    const weightBytes = weightBytesPerParam * paramsPerGpu;
+    const gradientBytes = 2 * paramsPerGpu; // BF16 gradients
+    // === Activation memory ===
+    let activationBytes;
+    const recomputeFactor = par.optimizationStrategy === 'full_recompute' ? 0.05 :
+        par.optimizationStrategy === 'selective_recompute' ? 0.15 : 1.0;
+    if (model.attentionType === 'mla') {
+        // MLA: compressed latent activation (very small!)
+        // Stores c_kv + c_q per token per layer
+        const kvRank = model.kvLoraRank;
+        activationBytes = layersPerDevice * s * microBatch * kvRank * 2 * recomputeFactor * 5;
+    }
+    else {
+        // Dense attention (GQA/MHA): stores full activation per token
+        // Includes: residual, layernorm, attention QKV output, FFN intermediate
+        // Factor accounts for: 10 base ops, 24/tp for head split, 5*nh*s/d for attention matrix
+        const baseFactor = 10 + 24 / tp + 5 * nh * s / d;
+        activationBytes = layersPerDevice * s * microBatch * d * baseFactor / tp * recomputeFactor;
+    }
+    const total = optimizerBytes + weightBytes + gradientBytes + activationBytes;
+    const totalGiB = total / (1024 * 1024 * 1024); // 内存用 GiB (1024³)
+    const budgetGiB = hwMemoryGb * (training.precision === 'fp8' ? 0.85 : 0.80);
+    return {
+        optimizer: optimizerBytes,
+        weights: weightBytes,
+        gradients: gradientBytes,
+        activation: activationBytes,
+        total,
+        totalGb: totalGiB,
+        withinBudget: budgetGiB - totalGiB,
+    };
+}
+// ============================================================
+// Parallelism Recommendation
+// ============================================================
+function recommendParallelism(model, hardware, totalGpus) {
+    const params = calcModelParams(model);
+    const activated = params.activatedPerToken;
+    // Pipeline Parallelism 策略:
+    // - PP 决定模型在多少层上被切分 (受 numLayers 限制)
+    // - TP 决定张量并行度 (受单节点 GPU 数限制, 通常 8)
+    // - 合理的 PP 范围: 1(小模型) → 8-16(大模型)
+    let tp = 1, pp = 1, ep = 1;
+    if (activated < 10e9) {
+        // 小模型: 无需 PP, TP 覆盖所有 GPU
+        tp = Math.min(totalGpus, 8);
+        pp = 1;
+    }
+    else if (activated < 50e9) {
+        // 中等模型 (10-50B): PP=4, TP=8
+        tp = 8;
+        pp = 4;
+    }
+    else {
+        // 超大模型: PP=8, TP=8
+        tp = 8;
+        pp = 8;
+    }
+    // 关键修正: 如果 tp * pp > totalGpus，降低 PP 以适配可用 GPU
+    // 例如: 72B 模型默认 pp=8, tp=8 (需64卡), 若只有32卡则 pp→4
+    while (tp * pp > totalGpus && pp > 1) {
+        pp--;
+    }
+    // PP 不能超过模型层数
+    pp = Math.min(pp, model.numLayers);
+    // MoE 模型必须设置 EP (Expert Parallelism) 否则所有 expert 都存储在单 GPU 上
+    if (model.type === 'moe' && model.numRoutedExperts) {
+        const maxEp = Math.min(model.numRoutedExperts, totalGpus / pp / tp);
+        ep = Math.max(1, maxEp);
+        // EP 也不能超过 expert 总数或 GPU 数量限制
+        ep = Math.min(ep, model.numRoutedExperts || 1, totalGpus / (pp * tp));
+    }
+    const dp = totalGpus / (tp * pp);
+    // Check memory per GPU to determine recompute strategy
+    const memPerGpu = params.activatedPerToken * 16 / tp / pp / 1e9; // bytes to GB
+    const strategy = memPerGpu > hardware.memoryGb * 0.7 ? 'full_recompute' :
+        memPerGpu > hardware.memoryGb * 0.5 ? 'selective_recompute' : 'no_recompute';
+    return {
+        tp,
+        pp,
+        dp: Math.max(1, Math.floor(dp)),
+        ep,
+        microBatchSize: model.type === 'dense'
+            ? Math.max(1, Math.min(4, Math.floor(256 / dp))) // Dense: small micro-batch (1-4)
+            : Math.max(1, Math.floor(15360 / dp)), // MoE: DeepSeek-style large batch
+        optimizationStrategy: strategy,
+    };
+}
+// ============================================================
+// Memory-Constrained Recommendations
+// ============================================================
+/**
+ * 计算指定 GPU 数量下能容纳的最大 batch size (选择性重算)
+ * 返回 {maxBatch, memoryGB}
+ */
+function calcMaxBatchSize(model, hardware, training, totalGpus, pp, recomputeStrategy = 'selective_recompute') {
+    const rcFactor = recomputeStrategy === 'full_recompute' ? 0.05 :
+        recomputeStrategy === 'selective_recompute' ? 0.15 : 1.0;
+    const budgetBytes = hardware.memoryGb * 1e9 * (training.precision === 'fp8' ? 0.85 : 0.80);
+    let bestResult = { maxBatch: 0, memoryGB: Infinity, dp: 1 };
+    const s = training.seqLen || Math.min(model.seqLen, 4096); // effective training seq length
+    const ppList = pp ? [pp] : [1, 2, 4, 8, 16];
+    for (const ppVal of ppList) {
+        if (ppVal > model.numLayers)
+            continue;
+        const layersPerDevice = model.numLayers / ppVal;
+        const tp = 8;
+        if (totalGpus < ppVal * tp)
+            continue;
+        if (totalGpus % (ppVal * tp) !== 0)
+            continue;
+        const dp = totalGpus / (ppVal * tp);
+        const params = calcModelParams(model);
+        const ep = Math.min(model.numRoutedExperts || 1, Math.max(1, dp));
+        const expertParams = 3 * model.hiddenSize * (model.moeIntermediateSize || 2048);
+        const moeLayers = model.numLayers - (model.firstKDenseLayers || 0);
+        let paramsPerGpu = ((params.embedding + params.positionEmbedding) / tp + params.attentionPerLayer * model.numLayers / (ppVal * tp));
+        if (model.type === 'moe') {
+            paramsPerGpu += (expertParams * (model.numSharedExperts || 1) * moeLayers) / (ppVal * tp);
+            paramsPerGpu += (expertParams * (model.numRoutedExperts || 1) * moeLayers) / (ppVal * tp * ep);
+            paramsPerGpu += (model.hiddenSize * (model.numRoutedExperts || 1) * moeLayers) / (ppVal * tp);
+        }
+        else {
+            paramsPerGpu += (3 * model.hiddenSize * (model.intermediateSize || model.hiddenSize * 3) * model.numLayers) / (ppVal * tp);
+        }
+        const nonActBytes = 16 * paramsPerGpu; // 12 (optim) + 2 (weight) + 2 (grad)
+        const actBudgetBytes = budgetBytes - nonActBytes;
+        if (actBudgetBytes <= 0)
+            continue;
+        // Activation per-token: MLA uses tiny compressed latent (kvRank), Dense uses full hidden size
+        const perTokenBytes = model.attentionType === 'mla'
+            ? model.kvLoraRank * 2 * rcFactor * 5
+            : (model.hiddenSize * (10 + 24 / tp + 5 * model.numAttentionHeads * s / model.hiddenSize) / tp) * 2 * rcFactor;
+        const maxMicroBatch = Math.floor(actBudgetBytes / (layersPerDevice * s * perTokenBytes));
+        const maxBatchSeqs = maxMicroBatch * dp; // 全局 batch = 每 DP 序列数 × DP 并行度
+        if (maxBatchSeqs <= 0)
+            continue;
+        const actualActBytes = layersPerDevice * s * (maxBatchSeqs / dp) * perTokenBytes;
+        const totalMemBytes = nonActBytes + actualActBytes;
+        if (maxBatchSeqs > bestResult.maxBatch) {
+            bestResult = { maxBatch: maxBatchSeqs, memoryGB: totalMemBytes / 1e9, dp };
+        }
+    }
+    return bestResult;
+}
+/**
+ * 计算给定 batch size 下需要的最少 GPU 数量 (选择性重算)
+ * 返回 {minGpus, optimalPP, optimalDp}
+ */
+function calcMinGpus(model, hardware, training, batchSize, recomputeStrategy = 'selective_recompute') {
+    const rcFactor = recomputeStrategy === 'full_recompute' ? 0.05 :
+        recomputeStrategy === 'selective_recompute' ? 0.15 : 1.0;
+    const budgetBytes = hardware.memoryGb * 1e9 * (training.precision === 'fp8' ? 0.85 : 0.80);
+    const tp = 8;
+    let best = { minGpus: 0, optimalPP: 0, optimalDp: 0, memoryGB: Infinity };
+    const s = training.seqLen || Math.min(model.seqLen, 4096); // effective training seq length
+    for (let totalGpus = 8; totalGpus <= 8192; totalGpus *= 2) {
+        for (const pp of [1, 2, 4, 8, 16]) {
+            if (pp > model.numLayers)
+                continue;
+            if (totalGpus < pp * tp)
+                continue;
+            if (totalGpus % (pp * tp) !== 0)
+                continue;
+            const dp = totalGpus / (pp * tp);
+            if (!Number.isInteger(dp))
+                continue;
+            if (dp < 1)
+                continue;
+            const layersPerDevice = model.numLayers / pp;
+            const ep = Math.min(model.numRoutedExperts || 1, Math.max(1, dp));
+            const expertParams = 3 * model.hiddenSize * (model.moeIntermediateSize || 2048);
+            const moeLayers = model.numLayers - (model.firstKDenseLayers || 0);
+            const params = calcModelParams(model);
+            let paramsPerGpu = ((params.embedding + params.positionEmbedding) / tp + params.attentionPerLayer * model.numLayers / (pp * tp));
+            if (model.type === 'moe') {
+                paramsPerGpu += (expertParams * (model.numSharedExperts || 1) * moeLayers) / (pp * tp);
+                paramsPerGpu += (expertParams * (model.numRoutedExperts || 1) * moeLayers) / (pp * tp * ep);
+                paramsPerGpu += (model.hiddenSize * (model.numRoutedExperts || 1) * moeLayers) / (pp * tp);
+            }
+            else {
+                paramsPerGpu += (3 * model.hiddenSize * (model.intermediateSize || model.hiddenSize * 3) * model.numLayers) / (pp * tp);
+            }
+            const nonActBytes = 16 * paramsPerGpu;
+            const microBatch = batchSize / dp;
+            // Activation per-token: MLA uses tiny compressed latent (kvRank), Dense uses full hidden size
+            const perTokenBytes = model.attentionType === 'mla'
+                ? model.kvLoraRank * 2 * rcFactor * 5
+                : (model.hiddenSize * (10 + 24 / tp + 5 * model.numAttentionHeads * s / model.hiddenSize) / tp) * 2 * rcFactor;
+            const actBytes = layersPerDevice * s * microBatch * perTokenBytes;
+            const totalMemBytes = nonActBytes + actBytes;
+            if (totalMemBytes <= budgetBytes && best.minGpus === 0) {
+                best = { minGpus: totalGpus, optimalPP: pp, optimalDp: dp, memoryGB: totalMemBytes / 1e9 };
+                return best;
+            }
+        }
+    }
+    return best;
+}
+// ============================================================
+function formatNumber(n, decimals = 2) {
+    if (n >= 1e15)
+        return (n / 1e15).toFixed(decimals) + ' PFLOPs';
+    if (n >= 1e12)
+        return (n / 1e12).toFixed(decimals) + ' TFLOPs';
+    if (n >= 1e9)
+        return (n / 1e9).toFixed(decimals) + ' BF';
+    if (n >= 1e6)
+        return (n / 1e6).toFixed(decimals) + ' M';
+    if (n >= 1e3)
+        return (n / 1e3).toFixed(decimals) + ' K';
+    return n.toFixed(decimals);
+}
+function formatParams(n) {
+    if (n >= 1e9)
+        return (n / 1e9).toFixed(2) + 'B';
+    if (n >= 1e6)
+        return (n / 1e6).toFixed(1) + 'M';
+    return n.toString();
+}
+function formatTime(hours) {
+    if (hours >= 8760)
+        return (hours / 8760).toFixed(1) + ' 年';
+    if (hours >= 24)
+        return (hours / 24).toFixed(1) + ' 天';
+    return hours.toFixed(1) + ' 小时';
+}
+function formatBytes(bytes) {
+    if (bytes >= 1e9)
+        return (bytes / 1e9).toFixed(2) + ' GB';
+    if (bytes >= 1e6)
+        return (bytes / 1e6).toFixed(1) + ' MB';
+    if (bytes >= 1e3)
+        return (bytes / 1e3).toFixed(1) + ' KB';
+    return bytes.toFixed(0) + ' B';
+}
+
+</script>
+
+<script>
+// ===== UI Logic =====
+let state = {
+  mode: 'dense',
+  modelIdx: 1,
+  hwIdx: 5,
+  gpuCount: 64,
+  phase: 'pretrain',
+  batchSize: 32,
+  numTokens: 100,
+  mfu: 0.45,
+  uptime: 0.93,
+  precision: 'bf16',
+  recompute: 'selective_recompute',
+  calcSig: '',
+  lastResult: null
+};
+
+function init() {
+  // Populate model select
+  const mSel = document.getElementById('modelSelect');
+  mSel.innerHTML = '';
+  MODEL_PRESETS.forEach((m, i) => {
+    if (m.type === state.mode) {
+      const opt = document.createElement('option');
+      opt.value = i;
+      opt.textContent = m.name;
+      mSel.appendChild(opt);
+    }
+  });
+  // Set default
+  if (state.mode === 'dense') state.modelIdx = MODEL_PRESETS.findIndex(m => m.name.includes('72B'));
+  else state.modelIdx = MODEL_PRESETS.findIndex(m => m.name.includes('V3'));
+  mSel.value = state.modelIdx;
+
+  // Populate hardware select
+  const hSel = document.getElementById('hwSelect');
+  hSel.innerHTML = '';
+  HARDWARE_PRESETS.forEach((h, i) => {
+    const opt = document.createElement('option');
+    opt.value = i;
+    opt.textContent = h.name;
+    hSel.appendChild(opt);
+  });
+  hSel.value = state.hwIdx;
+
+  // Phase tags
+  const pDiv = document.getElementById('phaseTags');
+  pDiv.innerHTML = '';
+  Object.keys(PHASE_CONFIGS).forEach(p => {
+    const span = document.createElement('span');
+    span.className = 'tag ' + (p === state.phase ? 'tag-active' : 'tag-inactive');
+    span.textContent = PHASE_CONFIGS[p].name;
+    span.onclick = () => { state.phase = p; init(); calc(); };
+    pDiv.appendChild(span);
+  });
+
+  calc();
+}
+
+function switchMode(mode) {
+  state.mode = mode;
+  document.getElementById('tabDense').className = 'tab ' + (mode === 'dense' ? 'tab-active' : 'tab-inactive');
+  document.getElementById('tabMoe').className = 'tab ' + (mode === 'moe' ? 'tab-active' : 'tab-inactive');
+  init();
+}
+
+function setPrec(p) {
+  state.precision = p;
+  document.getElementById('precBf16').className = 'tag ' + (p === 'bf16' ? 'tag-active' : 'tag-inactive');
+  document.getElementById('precFp8').className = 'tag ' + (p === 'fp8' ? 'tag-active' : 'tag-inactive');
+  calc();
+}
+
+function setRecompute(r) {
+  state.recompute = r;
+  document.getElementById('rcNone').className = 'tag ' + (r === 'no_recompute' ? 'tag-active' : 'tag-inactive');
+  document.getElementById('rcSel').className = 'tag ' + (r === 'selective_recompute' ? 'tag-active' : 'tag-inactive');
+  document.getElementById('rcFull').className = 'tag ' + (r === 'full_recompute' ? 'tag-active' : 'tag-inactive');
+  calc();
+}
+
+function calc() {
+  // Read UI state
+  state.modelIdx = parseInt(document.getElementById('modelSelect').value);
+  state.hwIdx = parseInt(document.getElementById('hwSelect').value);
+  state.gpuCount = parseInt(document.getElementById('gpuSlider').value);
+  state.batchSize = parseInt(document.getElementById('bsSlider').value);
+  state.numTokens = parseInt(document.getElementById('tokSlider').value);
+  state.mfu = parseInt(document.getElementById('mfuSlider').value) / 100;
+  state.uptime = parseInt(document.getElementById('upSlider').value) / 100;
+
+  const model = MODEL_PRESETS[state.modelIdx];
+  const hw = HARDWARE_PRESETS[state.hwIdx];
+
+  // Auto-parallel
+  const autoRec = recommendParallelism(model, hw, state.gpuCount);
+  const parallel = { ...autoRec, optimizationStrategy: state.recompute };
+
+  const training = {
+    phase: state.phase,
+    batchSize: state.batchSize,
+    numTokens: state.numTokens,
+    epochs: 1,
+    mfu: state.mfu,
+    precision: state.precision === 'fp8' && !hw.supportsFp8 ? 'bf16' : state.precision,
+    fp8Ratio: state.precision === 'fp8' ? 0.8 : 0,
+    clusterUptime: state.uptime,
+    gradAccumSteps: 4,
+    seqLen: Math.min(model.seqLen, 4096),
+    paperMode: false
+  };
+
+  const sig = [model.name, hw.name, state.gpuCount, parallel.tp, parallel.pp, parallel.dp, state.batchSize, state.numTokens, state.mfu, state.precision].join('|');
+  const changed = sig !== state.calcSig;
+  document.getElementById('calcStatus').innerHTML = changed ? '<span class="status-new">⚡ 已更改</span>' : '<span class="status-synced">✓ 已同步</span>';
+  document.getElementById('calcBtn').disabled = !changed;
+  document.getElementById('calcBtn').style.opacity = changed ? '1' : '0.5';
+
+  try {
+    const result = calculateTrainingCompute(model, hw, parallel, training);
+    state.lastResult = result;
+    render(result, model, hw, parallel, training);
+  } catch(e) {
+    console.error(e);
+  }
+}
+
+function doCalc() {
+  state.calcSig = [state.modelIdx, state.hwIdx, state.gpuCount, state.batchSize, state.numTokens, state.mfu, state.precision].join('|');
+  calc();
+}
+
+function render(r, model, hw, parallel, training) {
+  // Model stats
+  const mStats = document.getElementById('modelStats');
+  mStats.innerHTML = `
+    <div><span class="label">类型</span><span class="val">${model.type === 'moe' ? 'MoE' : 'Dense'}</span></div>
+    <div><span class="label">Attention</span><span class="val">${model.attentionType.toUpperCase()}</span></div>
+    <div><span class="label">层数</span><span class="val">${model.numLayers}</span></div>
+    <div><span class="label">Hidden</span><span class="val">${model.hiddenSize}</span></div>
+    <div><span class="label">Vocab</span><span class="val">${formatParams(model.vocabSize)}</span></div>
+    <div><span class="label">Seq Len</span><span class="val">${formatParams(model.seqLen)}</span></div>
+  `;
+
+  // HW stats
+  const hStats = document.getElementById('hwStats');
+  hStats.innerHTML = `
+    <div><span class="label">BF16</span><span class="val">${hw.fp16Tflops} T</span></div>
+    <div><span class="label">显存</span><span class="val">${hw.memoryGb} GB</span></div>
+    <div><span class="label">带宽</span><span class="val">${hw.memoryBandwidthTbs} TB/s</span></div>
+    <div><span class="label">FP8</span><span class="val">${hw.supportsFp8 ? (hw.fp8Tflops||'—')+' T' : '✗'}</span></div>
+  `;
+
+  // Key metrics
+  const km = document.getElementById('keyMetrics');
+  const budget = hw.memoryGb * (training.precision === 'fp8' ? 0.85 : 0.80);
+  const memOk = r.memory.totalGb <= budget;
+  km.innerHTML = `
+    <div class="metric"><div class="metric-val" style="color:#60a5fa">${formatParams(r.modelParams.total)}</div><div class="metric-label">总参数量</div><div class="note">非Embed: ${formatParams(r.modelParams.total - r.modelParams.embedding)}</div></div>
+    <div class="metric"><div class="metric-val" style="color:#a78bfa">${formatNumber(r.flops.totalTraining)}</div><div class="metric-label">训练 FLOPs</div><div class="note">Per token: ${formatNumber(r.flops.totalPerToken, 0)}</div></div>
+    <div class="metric"><div class="metric-val" style="color:#4ade80">${formatTime(r.time.effectiveHours)}</div><div class="metric-label">训练时间</div><div class="note">MFU ${(r.time.effectiveMFU/r.cluster.totalGpus*100).toFixed(1)}%</div></div>
+    <div class="metric"><div class="metric-val" style="color:${memOk ? '#4ade80' : '#ef4444'}">${r.memory.totalGb.toFixed(1)} GiB</div><div class="metric-label">Per GPU 显存</div><div class="note ${memOk ? 'ok' : 'err'}">${memOk ? '余量 ' + r.memory.withinBudget.toFixed(1) + ' GiB' : '超出 ' + Math.abs(r.memory.withinBudget).toFixed(1) + ' GiB'}</div></div>
+  `;
+
+  // Memory breakdown (total)
+  const totalP = r.modelParams.total;
+  const wb = totalP * (training.precision === 'fp8' ? 1 : 2);
+  const gb = totalP * 2;
+  const ob = totalP * 12;
+  const totalMem = wb + gb + ob;
+  document.getElementById('memBreakdown').innerHTML = `
+    <div class="metric"><div class="metric-val" style="color:#60a5fa;font-size:0.9rem">${(wb/1e9).toFixed(0)} GB</div><div class="metric-label">权重 x${training.precision === 'fp8' ? 1 : 2}B</div></div>
+    <div class="metric"><div class="metric-val" style="color:#4ade80;font-size:0.9rem">${(gb/1e9).toFixed(0)} GB</div><div class="metric-label">梯度 x2B</div></div>
+    <div class="metric"><div class="metric-val" style="color:#fb923c;font-size:0.9rem">${(ob/1e9).toFixed(0)} GB</div><div class="metric-label">优化器 x12B</div></div>
+    <div class="metric"><div class="metric-val" style="color:#facc15;font-size:0.9rem">${(totalMem/1073741824).toFixed(0)} GB</div><div class="metric-label">合计 x16B</div></div>
+  `;
+
+  // Empirical rule
+  const totalParamsB = r.modelParams.total / 1e9;
+  const empGpus = Math.ceil(totalParamsB * 20 / hw.memoryGb);
+  const ratio = r.cluster.totalGpus / empGpus;
+  document.getElementById('empRule').innerHTML = `
+    <div style="font-family:monospace;font-size:0.85rem;margin-bottom:8px">${formatParams(r.modelParams.total)} × 20 ÷ ${hw.memoryGb}GB ≈ <b>${empGpus.toLocaleString()}</b> 卡</div>
+    <div class="row3">
+      <div class="metric"><div class="metric-val" style="color:#fbbf24;font-size:0.9rem">${empGpus.toLocaleString()}</div><div class="metric-label">最小可训</div></div>
+      <div class="metric"><div class="metric-val" style="color:#67e8f9;font-size:0.9rem">${r.cluster.totalGpus.toLocaleString()}</div><div class="metric-label">当前配置</div></div>
+      <div class="metric"><div class="metric-val ${ratio >= 1.5 ? 'ok' : ratio >= 1 ? 'warn' : 'err'}" style="font-size:0.9rem">${ratio.toFixed(1)}x</div><div class="metric-label">安全倍数</div></div>
+    </div>
+  `;
+
+  // GPU memory breakdown
+  const memBudget = hw.memoryGb * (training.precision === 'fp8' ? 0.85 : 0.80);
+  const pct = v => (v / r.memory.total * 100).toFixed(1);
+  document.getElementById('gpuMem').innerHTML = `
+    <div style="margin-bottom:6px"><div class="label">优化器 Adam · ${formatBytes(r.memory.optimizer)} · ${pct(r.memory.optimizer)}%</div><div class="bar"><div class="bar-fill" style="width:$${pct(r.memory.optimizer)}%;background:#f97316"></div></div></div>
+    <div style="margin-bottom:6px"><div class="label">模型权重 · ${formatBytes(r.memory.weights)} · ${pct(r.memory.weights)}%</div><div class="bar"><div class="bar-fill" style="width:$${pct(r.memory.weights)}%;background:#3b82f6"></div></div></div>
+    <div style="margin-bottom:6px"><div class="label">梯度 · ${formatBytes(r.memory.gradients)} · ${pct(r.memory.gradients)}%</div><div class="bar"><div class="bar-fill" style="width:$${pct(r.memory.gradients)}%;background:#22c55e"></div></div></div>
+    <div style="margin-bottom:6px"><div class="label">激活值 · ${formatBytes(r.memory.activation)} · ${pct(r.memory.activation)}%</div><div class="bar"><div class="bar-fill" style="width:$${pct(r.memory.activation)}%;background:#a855f7"></div></div></div>
+    <div style="margin-top:8px;font-size:0.7rem;color:${memOk ? '#4ade80' : '#ef4444'}">预算: ${memBudget.toFixed(0)} GiB · 已用: ${r.memory.totalGb.toFixed(1)} GiB (${(r.memory.totalGb/memBudget*100).toFixed(0)}%)</div>
+  `;
+
+  // Time metrics
+  document.getElementById('timeMetrics').innerHTML = `
+    <div class="metric"><div class="metric-val" style="color:#fff;font-size:0.9rem">${(r.time.perIteration*1000).toFixed(0)} ms</div><div class="metric-label">单次迭代</div></div>
+    <div class="metric"><div class="metric-val" style="color:#fff;font-size:0.9rem">${formatMath(r.time.totalIterations)}</div><div class="metric-label">总迭代数</div></div>
+    <div class="metric"><div class="metric-val" style="color:#fff;font-size:0.9rem">${(r.communication.totalCommFraction*100).toFixed(1)}%</div><div class="metric-label">通信占比</div></div>
+  `;
+
+  // Calculation steps
+  const totalTok = training.numTokens * 1e9;
+  const tokensPerStep = state.batchSize * training.seqLen;
+  const totalSteps = totalTok / tokensPerStep;
+  const clusterTflops = hw.fp16Tflops * r.time.effectiveMFU * r.cluster.totalGpus;
+  document.getElementById('calcSteps').innerHTML = `
+    <div>① 数据: ${training.numTokens}B tokens × 1 epoch = ${training.numTokens}B tokens</div>
+    <div>② 每步: ${state.batchSize} batch × ${training.seqLen} seq = ${formatMath(tokensPerStep)} tokens/step</div>
+    <div>③ 步数: ${training.numTokens}B ÷ ${formatMath(tokensPerStep)} = ${formatMath(totalSteps)} steps</div>
+    <div>④ 每步 FLOPs: ${formatNumber(r.flops.totalPerSample)}</div>
+    <div>⑤ 总 FLOPs: ${formatNumber(r.flops.totalPerSample)} × ${formatMath(totalSteps)} = ${formatNumber(r.flops.totalTraining)}</div>
+    <div>⑥ 集群吞吐: ${hw.fp16Tflops} × ${(r.time.effectiveMFU*100).toFixed(1)}% × ${r.cluster.totalGpus} = ${formatNumber(clusterTflops*1e12)}/s</div>
+    <div>⑦ 每步耗时: ${formatNumber(r.flops.totalPerSample)} ÷ ${formatNumber(clusterTflops*1e12)} = ${r.time.perIteration.toFixed(3)}s</div>
+    <div style="margin-top:6px;padding-top:6px;border-top:1px solid #334155">⑧ 总时间: ${r.time.perIteration.toFixed(3)}s × ${formatMath(totalSteps)} = ${formatTime(r.time.effectiveHours)}</div>
+  `;
+}
+
+function formatMath(n) {
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
+  return n.toFixed(0);
+}
+
+// Initialize
+init();
+</script>
+</body>
+</html>

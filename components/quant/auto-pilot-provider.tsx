@@ -42,7 +42,7 @@ export function useAutoPilot() {
 export function AutoPilotProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState({
     isRunning: false, isAutoPilot: false, tradingCodes: [] as string[],
-    totalAssets: 0, totalPnL: 0, orders: [] as SimOrder[],
+    totalAssets: 0, totalPnL: 0, initialCash: 1000000, orders: [] as SimOrder[],
     signalHistory: [] as { code: string; direction: string; strength: number; reason: string; timestamp: number }[],
   });
   const refreshRef = useRef<() => Promise<void>>(async () => {});
@@ -58,6 +58,7 @@ export function AutoPilotProvider({ children }: { children: React.ReactNode }) {
           tradingCodes: json.data.tradingCodes || [],
           totalAssets: json.data.account?.totalAssets || 0,
           totalPnL: json.data.account?.totalPnL || 0,
+          initialCash: json.data.account?.initialCash || 1000000,
           orders: json.data.orders || [],
           signalHistory: json.data.signalHistory || [],
         });

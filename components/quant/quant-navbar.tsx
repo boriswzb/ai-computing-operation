@@ -35,6 +35,13 @@ export default function QuantNavbar({ activeTab }: QuantNavbarProps) {
           </div>
           <div className="flex items-center gap-4">
             <Link
+              href="/gpu"
+              className="text-xs px-3 py-1.5 rounded-lg border border-cyan-700/60 bg-cyan-900/30 hover:bg-cyan-800/40 hover:border-cyan-500 text-cyan-300 transition-colors flex items-center gap-1"
+              title="GPU资源管理系统"
+            >
+              🖥️ GPU算力
+            </Link>
+            <Link
               href="/quant"
               className="text-xs px-3 py-1.5 rounded-lg border border-slate-700 hover:border-amber-500 hover:text-amber-400 text-slate-300 transition-colors flex items-center gap-1"
               title="切到速览模式（一页式简洁界面）"

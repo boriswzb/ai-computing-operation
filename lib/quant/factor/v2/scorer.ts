@@ -23,6 +23,7 @@ import type {
 import { computeFactorPercentiles, checkCollinearity, fillIndustryMedian } from './percentile';
 import { neutralize } from './neutralize';
 import { detectFlags } from './factors';
+import { detectCrowding, applyCrowdingDiscount } from './factor-crowding';
 import { V2_DEFAULT_WEIGHTS, deriveWeightsFromIC } from './weights';
 
 // -- 评分（输入 pcts，输出 V2ScoreResult[]）------------
@@ -232,6 +233,14 @@ export function scoreV2(input: ScoreV2Input): ScoreV2Output {
   // 7. 评分
   let results = scoreFromPercentiles(neutralPcts, filteredCandidates, weightsUsed, filteredFlags);
 
+  // N-P0-1：因子拥挤度检测
+  const crowding = detectCrowding(results, 20);
+  if (crowding.isCrowded) {
+    results = applyCrowdingDiscount(results, crowding);
+    // 拥挤折扣后重排
+    results.sort((a, b) => b.composite - a.composite);
+  }
+
   // 8. 排序
   results.sort((a, b) => b.composite - a.composite);
   results.forEach((r, i) => { r.rank = i + 1; });
@@ -250,6 +259,10 @@ export function scoreV2(input: ScoreV2Input): ScoreV2Output {
       // P0 修复：暴露数据缺失率给前端
       dataLossRate: factorLossRate,
       dataLossWarnings,
+      // N-P0-1：因子拥挤度诊断
+      crowdingDiagnostics: crowding.diagnostics,
+      crowdingPillars: crowding.crowdedPillars,
+      ...(crowding.isCrowded ? { crowdingApplied: true } : {}),
     },
   };
 }

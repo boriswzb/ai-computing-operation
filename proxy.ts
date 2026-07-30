@@ -56,6 +56,16 @@ function generateGuestId(): string {
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
+  // ─── LLM Training Calculator SPA fallback ─────────────────
+  if (pathname === '/calculator' || pathname === '/') {
+    return NextResponse.next();
+  }
+  if (pathname.startsWith('/calculator') && !pathname.includes('.') && !pathname.includes('_next') && !pathname.startsWith('/api/')) {
+    const url = request.nextUrl.clone();
+    url.pathname = '/calculator/index.html';
+    return NextResponse.rewrite(url);
+  }
+
   // ─── 游客 ID 派发 ─────────────────────────────────────────
   // 给所有未登录的浏览器派发独立的 openmaic_guest_id cookie
   // 这样服务端可以区分不同的游客：每个游客有独立的账户/持仓/盯盘数据

@@ -187,7 +187,7 @@ export const UserDataStore = {
       `, [
         account.id, account.user_id, account.name, account.description ?? null,
         account.initial_cash ?? 1000000, account.current_cash ?? 1000000, account.frozen ?? 0,
-        account.total_assets ?? 1000000, account.status ?? 'paused', account.auto_pilot ?? 0,
+        account.total_assets ?? 1000000, account.status ?? 'paused', account.auto_pilot ?? 1,
         account.max_position_pct ?? 0.2, account.stop_loss_pct ?? 0.07, account.take_profit_pct ?? 0.15,
         account.total_pnl ?? 0, account.trading_codes ?? null, account.strategy_type ?? null,
         account.ensemble_type ?? null,

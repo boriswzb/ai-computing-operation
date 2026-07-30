@@ -100,3 +100,9 @@ dev.db
 .env
 .env.local
 .env.*.local
+
+# data files
+data/*.db
+data/*.db-journal
+*.xlsx
+*.csv

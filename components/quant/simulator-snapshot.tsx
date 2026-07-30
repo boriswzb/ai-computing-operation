@@ -20,6 +20,7 @@ interface AccountSnapshot {
   frozen: number;
   totalAssets: number;
   totalPnL: number;
+  initialCash: number;
   positions: { code: string; name: string; volume: number; avgCost: number; currentPrice: number; marketValue: number; unrealizedPnL: number; unrealizedPnLPct: number }[];
   isRunning: boolean;
   isAutoPilot: boolean;
@@ -430,6 +431,7 @@ export function SimulatorSnapshot({ onShowDetail }: { onShowDetail?: (stock: { c
           frozen: d.account.frozen,
           totalAssets: d.account.totalAssets,
           totalPnL: d.account.totalPnL,
+          initialCash: d.account.initialCash || 1000000,
           positions: rawPositions.map(p => ({
             ...p,
             name: p.name || positionNameMap[p.code] || p.code,
@@ -569,8 +571,9 @@ export function SimulatorSnapshot({ onShowDetail }: { onShowDetail?: (stock: { c
     );
   }
 
-  const pnlPct = account && account.totalAssets > 0 ? ((account.totalAssets - 1_000_000) / 1_000_000) * 100 : 0;
-  const totalPnl = account ? account.totalAssets - 1_000_000 : 0;
+  const initialCash = account?.initialCash || 1_000_000;
+  const pnlPct = account && account.totalAssets > 0 ? ((account.totalAssets - initialCash) / initialCash) * 100 : 0;
+  const totalPnl = account ? account.totalAssets - initialCash : 0;
 
   return (
     // id 锚点：② 推入交易池后滚动到此处（scroll-mt-20 留出 TopBar 高度）

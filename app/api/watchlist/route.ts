@@ -6,9 +6,37 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getServerUserId } from '@/lib/server/invite-codes';
 import { UserDataStore } from '@/lib/quant/store/user-data-store';
+import { engineManager } from '@/lib/quant/simulator/engine-manager';
+import { MACDStrategy } from '@/lib/quant/strategies/strategy-engine';
 import crypto from 'crypto';
 
 const generateId = () => crypto.randomUUID();
+
+/**
+ * 盯盘更新后，自动同步到引擎策略池
+ * - 如果引擎已在跑：给尚未注册盯盘代码追加默认 MACD 策略
+ * - 如果引擎未跑：不需要写 DB，因为下次 start 会自动从 watchlist 读取
+ */
+async function syncWatchlistToEngine(userId: string, codes: string[]): Promise<void> {
+  try {
+    if (!codes || codes.length === 0) return;
+    const engine = await engineManager.getForUser(userId);
+    if (!(engine as any).isRunning) return;
+    const currentCodes = engine.getTradingCodes();
+    let added = 0;
+    for (const code of codes) {
+      if (!currentCodes.includes(code)) {
+        engine.addStrategy(code, new MACDStrategy());
+        added++;
+      }
+    }
+    if (added > 0) {
+      console.log(`[watchlist-sync] ${userId}: +${added} 只股票已加入策略池`);
+    }
+  } catch (e) {
+    console.error('[watchlist-sync] sync failed:', e);
+  }
+}
 
 export async function GET(request: NextRequest) {
   try {
@@ -58,9 +86,9 @@ export async function POST(request: NextRequest) {
     // 查找已有分组或创建新的
     const existing = await UserDataStore.watchlists.getAll(userId);
     if (existing.length > 0) {
-      // 更新第一个分组
+      // 更新第一个分组（使用已有的 id，避免创建重复记录）
       await UserDataStore.watchlists.upsert({
-        id: `wl_${userId}`,
+        id: existing[0].id,
         user_id: userId,
         name: '我的盯盘',
         codes: JSON.stringify(list),
@@ -81,7 +109,14 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    return NextResponse.json({ success: true, count: list.length });
+    // 自动同步到交易池（tradingCodes）
+    const codes: string[] = list.map((item: any) => typeof item === 'string' ? item : item?.code).filter(Boolean);
+    if (codes.length > 0) {
+      // 异步同步，不阻塞响应
+      syncWatchlistToEngine(userId, codes);
+    }
+
+    return NextResponse.json({ success: true, count: list.length, synced: codes.length });
   } catch (e) {
     console.error('[API/watchlist] POST error:', e);
     return NextResponse.json({ success: false, error: '保存失败' }, { status: 500 });
